@@ -65,7 +65,8 @@ def main():
         frame_ids = [
             int(frame["frame_id"]) for frame in csv.DictReader(res.text.splitlines())
         ]
-        frame_id = frame_ids[len(frame_ids) // 2]
+        frame_id = 43765
+        # frame_id = frame_ids[len(frame_ids) // 2]
 
     print(f"Capture: {capture.folder}, frame: {frame_id}")
 
@@ -191,14 +192,37 @@ def main():
             with images_zip.open(f"cam{selected_ids[i]}/{frame_id:06d}.avif") as f:
                 img = Image.open(f)
 
+        with requests.get(
+            capture.asset_url(f"segmentation_parts/cam{selected_ids[i]}.zip")
+        ) as res:
+            images_zip = zipfile.ZipFile(io.BytesIO(res.content))
+            with images_zip.open(f"cam{selected_ids[i]}/{frame_id:06d}.png") as f:
+                segmentation = Image.open(f)
+                mask = np.array(segmentation) != 0
+                ys, _ = np.nonzero(mask)
+                y_crop = np.min(ys)
+                binary = mask.astype(np.uint8) * 255
+                binary_rgb = np.stack([binary, binary, binary], axis=-1)
+
+        cropped_img = img.crop((0, y_crop, img.width, y_crop + img.width))
+
         IMG_SCALE = 0.002
         server.scene.add_image(
-            name=f"image/{selected_ids[i]}",
-            image=np.array(img),
+            name=f"mask/{selected_ids[i]}",
+            image=binary_rgb,
             position=camera_transl[selected_idx[i]] * 0.01,
             wxyz=transform.SO3.from_matrix(camera_rot[selected_idx[i]]).wxyz,
-            render_width=img.width * IMG_SCALE,
-            render_height=img.height * IMG_SCALE,
+            render_width=segmentation.width * IMG_SCALE,
+            render_height=segmentation.height * IMG_SCALE,
+        )
+
+        server.scene.add_image(
+            name=f"image/{selected_ids[i]}",
+            image=np.asarray(cropped_img),
+            position=camera_transl[selected_idx[i]] * 0.01,
+            wxyz=transform.SO3.from_matrix(camera_rot[selected_idx[i]]).wxyz,
+            render_width=cropped_img.width * IMG_SCALE,
+            render_height=cropped_img.height * IMG_SCALE,
         )
 
     try:
