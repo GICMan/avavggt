@@ -8,6 +8,8 @@ val_ratio = 0.1
 # implied test_ratio = 0.1
 
 num_views = 6
-num_aux = 8
-num_frames = 10
+num_aux = 4
+num_frames = 8
 view_angle = 80
+
+max_samples = 100

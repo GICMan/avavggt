@@ -35,6 +35,7 @@ class Config:
     num_aux: int
     num_frames: int
     view_angle: float
+    max_samples: int
 
 
 @dataclass(frozen=True)
@@ -207,7 +208,7 @@ class DatasetBuilder:
             "test": captures[num_train + num_val + 1 :],
         }
 
-    def _create_samples(self, captures: List[Capture]) -> List[Sample]:
+    def _create_samples(self, captures: List[Capture], path: Path) -> List[Sample]:
         """
         Create samples from a list of captures. For each capture:
             1. Retrieve frame ids
@@ -220,7 +221,10 @@ class DatasetBuilder:
             5. Filter view for auxiliary and then randomly sample
             6. Retrieve images and masks for each sampled view
         """
+        path.mkdir(parents=True, exist_ok=True)
         samples = []
+        curr_sample = 0
+        curr_shard = 0
         for cap in captures:
             logger.info(f"------ Sampling capture: {cap.folder} ------")
             with cap.get("frame_list.csv") as res:
@@ -296,7 +300,9 @@ class DatasetBuilder:
 
             logger.info("Sampling...")
             for frame_id in sampled_frames:
-                logger.info(f"Frame: {frame_id}")
+                logger.info(
+                    f"Frame: {frame_id}, Sample: {curr_sample}/100, Shard {curr_shard}"
+                )
                 input_imgs = []
                 input_masks = []
                 for cam in input_cams:
@@ -329,6 +335,12 @@ class DatasetBuilder:
                     )
                 )
 
+                curr_sample += 1
+                if curr_sample > self.c.max_samples:
+                    np.save(path / f"shard{curr_shard:03d}.npy", samples)
+                    samples = []
+                    curr_shard += 1
+
         return samples
 
     def build(self):
@@ -339,7 +351,7 @@ class DatasetBuilder:
             f"test (implied): {len(captures['test'])}"
         )
 
-        self._create_samples(captures["train"])
+        self._create_samples(captures["train"], Path("dataset/train/"))
 
 
 def main():
