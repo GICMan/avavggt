@@ -96,65 +96,46 @@ class Camera:
     def position(self):
         return self.c2w[:3, 3]
 
-    def _get_img(self, frame_id):
-        # cache zip
+    def fetch(self):
+        """Fetch the zip file for the camera images and segments and cache it to disk"""
         path = Path(f"./tmp/{self.cap.folder}/imgs/cam{self.id}.zip")
         try:
-            images_zip = zipfile.ZipFile(path)
-            logger.info("-> Zip cached")
+            self.img_zip = zipfile.ZipFile(path)
         except FileNotFoundError:
-            logger.info("-> Zip not found fetching...")
             with self.cap.get(f"image/cam{self.id}.zip") as res:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with open(path, "wb") as f:
                     f.write(res.content)
-                images_zip = zipfile.ZipFile(io.BytesIO(res.content))
-            logger.info("-> Done.")
+                self.img_zip = zipfile.ZipFile(io.BytesIO(res.content))
 
-        with images_zip.open(f"cam{self.id}/{frame_id:06d}.avif") as f:
-            img = Image.open(f)
-            img.load()
-            return img
-
-    def _get_seg(self, frame_id):
-        # cache zip
         path = Path(f"./tmp/{self.cap.folder}/masks/cam{self.id}.zip")
         try:
-            images_zip = zipfile.ZipFile(path)
-            logger.info("-> Zip cached")
+            self.seg_zip = zipfile.ZipFile(path)
         except:
-            logger.info("-> Zip not found fetching...")
             with self.cap.get(f"segmentation_parts/cam{self.id}.zip") as res:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with open(path, "wb") as f:
                     f.write(res.content)
-                images_zip = zipfile.ZipFile(io.BytesIO(res.content))
-            logger.info("-> Done.")
-
-        with images_zip.open(f"cam{self.id}/{frame_id:06d}.png") as f:
-            img = Image.open(f)
-            img.load()
-            return img
+                self.seg_zip = zipfile.ZipFile(io.BytesIO(res.content))
 
     def get_img(self, frame_id):
-        logger.info(f"Fetching image cam{self.id}/{frame_id}")
-        img = self._get_img(frame_id)
-        logger.info("-> Fetching mask")
-        seg = self._get_seg(frame_id)
+        logger.info(f"Getting image cam{self.id}/{frame_id}")
 
-        mask = np.array(seg) != 0
-        ys, _ = np.nonzero(mask)
-        y_crop = np.min(ys)
-        binary_mask = mask.astype(np.uint8) * 255
+        with self.seg_zip.open(f"cam{self.id}/{frame_id:06d}.png") as f:
+            seg = Image.open(f)
+            mask = np.array(seg) != 0
+            ys, _ = np.nonzero(mask)
+            y_crop = np.min(ys)
+            binary_mask = mask.astype(np.uint8) * 255
 
-        box = (0, y_crop, img.width, y_crop + img.width)
-        cropped_img = img.crop(box)
-        cropped_mask = Image.fromarray(binary_mask).crop(box)
+        with self.img_zip.open(f"cam{self.id}/{frame_id:06d}.avif") as f:
+            img = Image.open(f)
+            box = (0, y_crop, img.width, y_crop + img.width)
+            cropped_img = img.crop(box)
+            cropped_mask = Image.fromarray(binary_mask).crop(box)
 
         resized_img = cropped_img.resize((518, 518))
         resized_mask = cropped_mask.resize((518, 518))
-
-        logger.info("-> Cropped & resized")
 
         return np.asarray(resized_img), np.asarray(resized_mask)
 
@@ -296,6 +277,10 @@ class DatasetBuilder:
 
             logger.info(f"cameras remaining: {len(filtered_remaining)}/80")
 
+            logger.info(f"Fetching input cameras")
+            for cam in input_cams:
+                cam.fetch()
+
             sampled_frames = random.sample(frame_ids, self.c.num_frames)
 
             logger.info("Sampling...")
@@ -314,6 +299,7 @@ class DatasetBuilder:
                 aux_imgs = []
                 aux_masks = []
                 for cam in aux_cams:
+                    cam.fetch()
                     img, mask = cam.get_img(frame_id)
                     aux_imgs.append(img)
                     aux_masks.append(mask)
