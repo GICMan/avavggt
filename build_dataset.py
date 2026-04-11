@@ -12,6 +12,7 @@ from typing import Dict, List
 from dataclasses import dataclass
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(stream=sys.stdout, level=logging.INFO)
@@ -39,6 +40,8 @@ class Config:
     num_frames: int
     view_angle: float
     max_samples: int
+
+    cache: bool
 
 
 @dataclass(frozen=True)
@@ -86,6 +89,8 @@ class Camera:
         self.cap = cap
         self.intrins = np.asarray(cam["K"], dtype=np.float64).T
 
+        self.frame_ids = []
+
         # world to camera
         w2c = np.asarray(cam["T"], dtype=np.float64).T
 
@@ -101,6 +106,9 @@ class Camera:
     @property
     def position(self):
         return self.c2w[:3, 3]
+
+    def add_frame_ids(self, frame_ids):
+        self.frame_ids = self.frame_ids + frame_ids
 
     def _fetch(self, asset, path: Path | None):
         with self.cap.get(f"{asset}/cam{self.id}.zip") as res:
@@ -199,7 +207,7 @@ class DatasetBuilder:
             "test": captures[num_train + num_val + 1 :],
         }
 
-    def _create_samples(self, captures: List[Capture], path: Path) -> List[Sample]:
+    def _create_samples(self, cap: Capture, pbar) -> List[Sample]:
         """
         Create samples from a list of captures. For each capture:
             1. Retrieve frame ids
@@ -212,137 +220,148 @@ class DatasetBuilder:
             5. Filter view for auxiliary and then randomly sample
             6. Retrieve images and masks for each sampled view
         """
-        path.mkdir(parents=True, exist_ok=True)
-        samples = []
-        pbar = tqdm(total=len(captures) * self.c.num_frames)
-        for cap in captures:
-            logger.info(f"------ Sampling capture: {cap.folder} ------")
-            with cap.get("frame_list.csv") as res:
-                frame_ids = [
-                    int(frame["frame_id"])
-                    for frame in csv.DictReader(res.text.splitlines())
-                ]
+        logger.info(f"------ Sampling capture: {cap.folder} ------")
 
-            logger.info(f"frame list retrieved")
+        with cap.get("frame_list.csv") as res:
+            frame_ids = [
+                int(frame["frame_id"])
+                for frame in csv.DictReader(res.text.splitlines())
+            ]
+        logger.info(f"frame list retrieved")
 
-            with cap.get("head_pose/head_pose.zip") as res:
-                head_pose_zip = zipfile.ZipFile(io.BytesIO(res.content))
+        with cap.get("head_pose/head_pose.zip") as res:
+            head_pose_zip = zipfile.ZipFile(io.BytesIO(res.content))
 
-            # note that we use the head pose in the first frame as it is
-            # expected to be somewhat neutral, forward facing.
-            # be sure to pad frame_id with zeros in file name
-            with head_pose_zip.open(f"{frame_ids[0]:06d}.txt") as f:
-                head2world = np.vstack([np.loadtxt(f), np.asarray([0, 0, 0, 1])])
+        # note that we use the head pose in the first frame as it is
+        # expected to be somewhat neutral, forward facing.
+        # be sure to pad frame_id with zeros in file name
+        with head_pose_zip.open(f"{frame_ids[0]:06d}.txt") as f:
+            head2world = np.vstack([np.loadtxt(f), np.asarray([0, 0, 0, 1])])
+        logger.info(f"head pose retrieved")
 
-            logger.info(f"head pose retrieved")
+        w2h_rot = head2world[:3, :3].T
+        w2h_transl = -w2h_rot @ head2world[:3, 3]
 
-            w2h_rot = head2world[:3, :3].T
-            w2h_transl = -w2h_rot @ head2world[:3, 3]
+        # the default coordinate frame using one of the frontal cameras
+        # as a reference with it's line of sight being the z axis.
+        # We re-orient, so coordinate frame is upright.
+        orient_rot = transform.SO3.from_x_radians(np.pi / 2).as_matrix()
 
-            # the default coordinate frame using one of the frontal cameras
-            # as a reference with it's line of sight being the z axis.
-            # We re-orient, so coordinate frame is upright.
-            orient_rot = transform.SO3.from_x_radians(np.pi / 2).as_matrix()
+        with cap.get("camera_calibration.json") as res:
+            calibration = res.json()["KRT"]
+        logger.info(f"camera calibration retrieved")
 
-            with cap.get("camera_calibration.json") as res:
-                calibration = res.json()["KRT"]
+        cams: List[Camera] = []
+        cam_pos = []
+        for cam in calibration:
+            c = Camera(cap, cam, w2h_rot, w2h_transl, orient_rot)
+            cams.append(c)
+            cam_pos.append(c.position)
+        cam_pos = np.stack(cam_pos)
 
-            logger.info(f"camera calibration retrieved")
+        input_cams = []
+        remaining_cams = cams.copy()
+        # ensure rays are oriented the same as the front of the head
+        OFFSET = -np.pi / 2
+        # degrees to radians
+        angle = self.c.view_angle * np.pi / 180
+        for i in np.linspace(-angle, angle, num=self.c.num_views):
+            # apply vector math to find point closest to line in direction
+            # of unit vector dir_vec
+            dir_vec = np.array([np.cos(OFFSET + i), np.sin(OFFSET + i), 0])
+            proj = np.dot(cam_pos, dir_vec)
+            proj = np.maximum(proj, 0)
 
-            cams: List[Camera] = []
-            cam_pos = []
-            for cam in calibration:
-                c = Camera(cap, cam, w2h_rot, w2h_transl, orient_rot)
-                cams.append(c)
-                cam_pos.append(c.position)
-            cam_pos = np.stack(cam_pos)
+            closest_point = proj[:, None] * dir_vec[None, :]
+            distances = np.linalg.norm(cam_pos - closest_point, axis=1)
+            min_idx = np.argmin(distances)
+            input_cams.append(cams[min_idx])
+            remaining_cams.pop(min_idx)
 
-            input_cams = []
-            remaining_cams = cams.copy()
-            # ensure rays are oriented the same as the front of the head
-            OFFSET = -np.pi / 2
-            # degrees to radians
-            angle = self.c.view_angle * np.pi / 180
-            for i in np.linspace(-angle, angle, num=self.c.num_views):
-                # apply vector math to find point closest to line in direction
-                # of unit vector dir_vec
-                dir_vec = np.array([np.cos(OFFSET + i), np.sin(OFFSET + i), 0])
-                proj = np.dot(cam_pos, dir_vec)
-                proj = np.maximum(proj, 0)
+        logger.info("input cameras selected:")
+        logger.info([cam.id for cam in input_cams])
 
-                closest_point = proj[:, None] * dir_vec[None, :]
-                distances = np.linalg.norm(cam_pos - closest_point, axis=1)
-                min_idx = np.argmin(distances)
-                input_cams.append(cams[min_idx])
-                remaining_cams.pop(min_idx)
+        # the frontal cameras lie in the direction of the negative y-axis
+        # relative to the origin (the head pose location). Pick only cameras
+        # on the frontal side of the head by comparing the y location to zero.
+        filtered_remaining = [cam for cam in remaining_cams if cam.position[1] < 0]
 
-            logger.info("input cameras selected:")
-            logger.info([cam.id for cam in input_cams])
+        logger.info(f"cameras remaining: {len(filtered_remaining)}/80")
 
-            # the frontal cameras lie in the direction of the negative y-axis
-            # relative to the origin (the head pose location). Pick only cameras
-            # on the frontal side of the head by comparing the y location to zero.
-            filtered_remaining = [cam for cam in remaining_cams if cam.position[1] < 0]
+        logger.info(f"Fetching input cameras")
 
-            logger.info(f"cameras remaining: {len(filtered_remaining)}/80")
+        # with ThreadPoolExecutor(max_workers=8) as ex:
+        #     ex.map(lambda cam: cam.fetch(self.c.cache), input_cams)
+        for cam in input_cams:
+            cam.add_frame_ids(sampled_frames)
 
-            logger.info(f"Fetching input cameras")
-            with ThreadPoolExecutor(max_workers=8) as ex:
-                ex.map(lambda cam: cam.fetch(), input_cams)
+        frame_cams = {}
+        for frame_id in sampled_frames:
+            aux_cams = random.sample(filtered_remaining, self.c.num_aux)
+            frame_cams[frame_id] = aux_cams
+            for cam in aux_cams:
+                cam.add_frame_ids([frame_id])
 
-            sampled_frames = random.sample(frame_ids, self.c.num_frames)
+        for cam in cams:
+            cam.fetch()
 
-            logger.info("Sampling...")
-            for frame_id in sampled_frames:
-                logger.info(f"Frame: {frame_id}, Sample: {len(samples) + 1}")
+            
 
-                aux_cams = random.sample(filtered_remaining, self.c.num_aux)
-                aux_imgs = []
-                aux_masks = []
-                input_imgs = []
-                input_masks = []
-
-                with ThreadPoolExecutor(max_workers=8) as ex:
-                    ex.map(lambda cam: cam.fetch(cache=False), aux_cams)
-
-                try:
-                    for cam in aux_cams:
-                        img, mask = cam.get_img(frame_id)
-                        aux_imgs.append(img)
-                        aux_masks.append(mask)
-                    for cam in input_cams:
-                        img, mask = cam.get_img(frame_id)
-                        input_imgs.append(img)
-                        input_masks.append(mask)
-
-                # throws when a frame can't be found, which
-                # sometimes happens because the data set it garbo
-                except KeyError:
-                    # randomly pick new frames until on is found
-                    # that has not been choosen yet
-                    logger.warning("frame not found, skipping and picking new")
-                    new_frame_id = random.choice(frame_ids)
-                    while new_frame_id in sampled_frames:
-                        new_frame_id = random.choice(frame_ids)
-                    sampled_frames.appned(new_frame_id)
-                    continue
-
-                s = Sample(
-                    source=cap,
-                    frame_id=frame_id,
-                    input_cam_ids=[cam.id for cam in input_cams],
-                    input_masks=np.stack(input_masks),
-                    input_imgs=np.stack(input_imgs),
-                    input_c2ws=np.stack([cam.c2w for cam in input_cams]),
-                    input_intrin=np.stack([cam.intrins for cam in input_cams]),
-                    aux_cam_ids=[cam.id for cam in aux_cams],
-                    aux_masks=np.stack(aux_masks),
-                    aux_imgs=np.stack(aux_imgs),
-                    aux_c2ws=np.stack([cam.c2w for cam in aux_cams]),
-                    aux_intrin=np.stack([cam.intrins for cam in aux_cams]),
-                )
-                samples.append(s.write())
-                pbar.update(1)
+        # sampled_frames = random.sample(frame_ids, self.c.num_frames)
+        #
+        # samples = []
+        #
+        # logger.info("Sampling...")
+        for frame_id in sampled_frames:
+            # logger.info(f"Frame: {frame_id}, Sample: {len(samples) + 1}")
+            #
+            # aux_cams = random.sample(filtered_remaining, self.c.num_aux)
+            # aux_imgs = []
+            # aux_masks = []
+            # input_imgs = []
+            # input_masks = []
+            #
+            # with ThreadPoolExecutor(max_workers=6) as ex:
+            #     ex.map(lambda cam: cam.fetch(cache=False), aux_cams)
+            #
+            # try:
+            #     for cam in aux_cams:
+            #         img, mask = cam.get_img(frame_id)
+            #         aux_imgs.append(img)
+            #         aux_masks.append(mask)
+            #     for cam in input_cams:
+            #         img, mask = cam.get_img(frame_id)
+            #         input_imgs.append(img)
+            #         input_masks.append(mask)
+            #
+            # # throws when a frame can't be found, which
+            # # sometimes happens because the data set it garbo
+            # except KeyError:
+            #     # randomly pick new frames until on is found
+            #     # that has not been choosen yet
+            #     logger.warning("frame not found, skipping and picking new")
+            #     new_frame_id = random.choice(frame_ids)
+            #     while new_frame_id in sampled_frames:
+            #         new_frame_id = random.choice(frame_ids)
+            #     sampled_frames.appned(new_frame_id)
+            #     continue
+            #
+            # s = Sample(
+            #     source=cap,
+            #     frame_id=frame_id,
+            #     input_cam_ids=[cam.id for cam in input_cams],
+            #     input_masks=np.stack(input_masks),
+            #     input_imgs=np.stack(input_imgs),
+            #     input_c2ws=np.stack([cam.c2w for cam in input_cams]),
+            #     input_intrin=np.stack([cam.intrins for cam in input_cams]),
+            #     aux_cam_ids=[cam.id for cam in aux_cams],
+            #     aux_masks=np.stack(aux_masks),
+            #     aux_imgs=np.stack(aux_imgs),
+            #     aux_c2ws=np.stack([cam.c2w for cam in aux_cams]),
+            #     aux_intrin=np.stack([cam.intrins for cam in aux_cams]),
+            # )
+            # samples.append(s.write())
+            # pbar.update(1)
 
         return samples
 
@@ -353,6 +372,16 @@ class DatasetBuilder:
             f"val: {len(captures['val'])} "
             f"test (implied): {len(captures['test'])}"
         )
+
+        tqdm.set_lock(Lock())
+        pbar = tqdm(total=len(captures["train"] * self.c.num_frames))
+
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            futures = [
+                ex.submit(self._create_samples, cap, pbar) for cap in captures["train"]
+            ]
+            for future in as_completed(futures):
+                all_samples.extend(future.result())
 
         self._create_samples(captures["train"], Path("dataset/train/"))
 
