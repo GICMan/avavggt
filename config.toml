@@ -2,8 +2,7 @@ ava_bucket = "https://fb-baas-f32eacb9-8abb-11eb-b2b8-4857dd089e15.s3.amazonaws.
 seed = 42
 
 # data splitting
-id_list = "./256_ids.csv"
-train_ratio = 0.8
+train_ratio = 0.01
 val_ratio = 0.1
 # implied test_ratio = 0.1
 

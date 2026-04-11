@@ -11,12 +11,12 @@ import requests
 from typing import Dict, List
 from dataclasses import dataclass
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Lock
+from itertools import batched
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(stream=sys.stdout, level=logging.INFO)
-
 
 import viser.transforms as transform
 import numpy as np
@@ -31,7 +31,6 @@ class Config:
     seed: int
 
     # data splitting
-    id_list: str
     train_ratio: float
     val_ratio: float
 
@@ -120,42 +119,54 @@ class Camera:
 
     def fetch(self, cache=True):
         """Fetch the zip file for the camera images and segments and cache it to disk"""
+        if len(self.frame_ids) == 0:
+            return False
+
         if cache:
             img_cache = Path(f"./tmp/{self.cap.folder}/images/cam{self.id}.zip")
             try:
-                self.img_zip = zipfile.ZipFile(img_cache)
+                img_zip = zipfile.ZipFile(img_cache)
             except FileNotFoundError:
-                self.img_zip = self._fetch("image", img_cache)
+                img_zip = self._fetch("image", img_cache)
 
             seg_cache = Path(f"./tmp/{self.cap.folder}/segmentation/cam{self.id}.zip")
             try:
-                self.seg_zip = zipfile.ZipFile(seg_cache)
+                seg_zip = zipfile.ZipFile(seg_cache)
             except FileNotFoundError:
-                self.seg_zip = self._fetch("segmentation_parts", seg_cache)
+                seg_zip = self._fetch("segmentation_parts", seg_cache)
         else:
-            self.img_zip = self._fetch("image", None)
-            self.seg_zip = self._fetch("segmentation_parts", None)
+            img_zip = self._fetch("image", None)
+            seg_zip = self._fetch("segmentation_parts", None)
 
-    def get_img(self, frame_id):
-        logger.info(f"Getting image cam{self.id}/{frame_id}")
+        self.imgs = {}
+        self.masks = {}
 
-        with self.seg_zip.open(f"cam{self.id}/{frame_id:06d}.png") as f:
-            seg = Image.open(f)
-            mask = np.array(seg) != 0
-            ys, _ = np.nonzero(mask)
-            y_crop = np.min(ys)
-            binary_mask = mask.astype(np.uint8) * 255
+        for frame_id in self.frame_ids:
+            try:
+                with seg_zip.open(f"cam{self.id}/{frame_id:06d}.png") as f:
+                    seg = Image.open(f)
+                    mask = np.array(seg) != 0
+                    ys, _ = np.nonzero(mask)
+                    y_crop = np.min(ys)
+                    binary_mask = mask.astype(np.uint8) * 255
 
-        with self.img_zip.open(f"cam{self.id}/{frame_id:06d}.avif") as f:
-            img = Image.open(f)
-            box = (0, y_crop, img.width, y_crop + img.width)
-            cropped_img = img.crop(box)
-            cropped_mask = Image.fromarray(binary_mask).crop(box)
+                with img_zip.open(f"cam{self.id}/{frame_id:06d}.avif") as f:
+                    img = Image.open(f)
+                    box = (0, y_crop, img.width, y_crop + img.width)
+                    cropped_img = img.crop(box)
+                    cropped_mask = Image.fromarray(binary_mask).crop(box)
 
-        resized_img = cropped_img.resize((518, 518))
-        resized_mask = cropped_mask.resize((518, 518))
+                resized_img = cropped_img.resize((518, 518))
+                resized_mask = cropped_mask.resize((518, 518))
 
-        return np.asarray(resized_img), np.asarray(resized_mask)
+                self.imgs[frame_id] = np.asarray(resized_img)
+                self.masks[frame_id] = np.asarray(resized_mask)
+            except KeyError:
+                logger.warning(
+                    f"Frame id could not be found {self.source.folder}/{self.id}/{frame_id:006d}"
+                )
+
+        return True
 
 
 class DatasetBuilder:
@@ -175,7 +186,7 @@ class DatasetBuilder:
         (test ratio is implied).
         """
         logger.info("Reading id list csv")
-        with open(self.c.id_list, newline="") as file:
+        with open("256_ids.csv", newline="") as file:
             csv_reader = csv.DictReader(file)
             ids = list(csv_reader)
             random.shuffle(ids)
@@ -288,82 +299,79 @@ class DatasetBuilder:
 
         logger.info(f"cameras remaining: {len(filtered_remaining)}/80")
 
-        logger.info(f"Fetching input cameras")
+        # sample 2 extra frames in case up to 2 of the samples are bad and have
+        # to be discarded. They may be bad if there are dropped frames on a
+        # specific camera.
+        sampled_frames = random.sample(frame_ids, self.c.num_frames + 2)
+        logger.info(f"frames sampled: {sampled_frames}")
 
         # with ThreadPoolExecutor(max_workers=8) as ex:
         #     ex.map(lambda cam: cam.fetch(self.c.cache), input_cams)
         for cam in input_cams:
             cam.add_frame_ids(sampled_frames)
 
-        frame_cams = {}
+        aux_cams = {}
         for frame_id in sampled_frames:
-            aux_cams = random.sample(filtered_remaining, self.c.num_aux)
-            frame_cams[frame_id] = aux_cams
-            for cam in aux_cams:
+            c = random.sample(filtered_remaining, self.c.num_aux)
+            aux_cams[frame_id] = c
+            for cam in c:
                 cam.add_frame_ids([frame_id])
 
+        dl_pbar = tqdm(total=len(filtered_remaining) // 2 + 6)
         for cam in cams:
-            cam.fetch()
+            if cam.fetch(cache=self.c.cache):
+                dl_pbar.update(1)
 
-            
-
-        # sampled_frames = random.sample(frame_ids, self.c.num_frames)
-        #
-        # samples = []
-        #
-        # logger.info("Sampling...")
+        logger.info("Sampling...")
+        samples = []
         for frame_id in sampled_frames:
-            # logger.info(f"Frame: {frame_id}, Sample: {len(samples) + 1}")
-            #
-            # aux_cams = random.sample(filtered_remaining, self.c.num_aux)
-            # aux_imgs = []
-            # aux_masks = []
-            # input_imgs = []
-            # input_masks = []
-            #
-            # with ThreadPoolExecutor(max_workers=6) as ex:
-            #     ex.map(lambda cam: cam.fetch(cache=False), aux_cams)
-            #
-            # try:
-            #     for cam in aux_cams:
-            #         img, mask = cam.get_img(frame_id)
-            #         aux_imgs.append(img)
-            #         aux_masks.append(mask)
-            #     for cam in input_cams:
-            #         img, mask = cam.get_img(frame_id)
-            #         input_imgs.append(img)
-            #         input_masks.append(mask)
-            #
-            # # throws when a frame can't be found, which
-            # # sometimes happens because the data set it garbo
-            # except KeyError:
-            #     # randomly pick new frames until on is found
-            #     # that has not been choosen yet
-            #     logger.warning("frame not found, skipping and picking new")
-            #     new_frame_id = random.choice(frame_ids)
-            #     while new_frame_id in sampled_frames:
-            #         new_frame_id = random.choice(frame_ids)
-            #     sampled_frames.appned(new_frame_id)
-            #     continue
-            #
-            # s = Sample(
-            #     source=cap,
-            #     frame_id=frame_id,
-            #     input_cam_ids=[cam.id for cam in input_cams],
-            #     input_masks=np.stack(input_masks),
-            #     input_imgs=np.stack(input_imgs),
-            #     input_c2ws=np.stack([cam.c2w for cam in input_cams]),
-            #     input_intrin=np.stack([cam.intrins for cam in input_cams]),
-            #     aux_cam_ids=[cam.id for cam in aux_cams],
-            #     aux_masks=np.stack(aux_masks),
-            #     aux_imgs=np.stack(aux_imgs),
-            #     aux_c2ws=np.stack([cam.c2w for cam in aux_cams]),
-            #     aux_intrin=np.stack([cam.intrins for cam in aux_cams]),
-            # )
-            # samples.append(s.write())
-            # pbar.update(1)
+            aux_imgs = []
+            aux_masks = []
+            input_imgs = []
+            input_masks = []
 
-        return samples
+            try:
+                for cam in aux_cams[frame_id]:
+                    aux_imgs.append(cam.imgs[frame_id])
+                    aux_masks.append(cam.masks[frame_id])
+                for cam in input_cams:
+                    input_imgs.append(cam.imgs[frame_id])
+                    input_masks.append(cam.masks[frame_id])
+
+            except KeyError:
+                # randomly pick new frames until on is found
+                # that has not been choosen yet
+                logger.warning("frame not found, skipping and picking new")
+                # new_frame_id = random.choice(frame_ids)
+                # while new_frame_id in sampled_frames:
+                #     new_frame_id = random.choice(frame_ids)
+                # sampled_frames.appned(new_frame_id)
+                continue
+
+            s = Sample(
+                source=cap,
+                frame_id=frame_id,
+                input_cam_ids=[cam.id for cam in input_cams],
+                input_masks=np.stack(input_masks),
+                input_imgs=np.stack(input_imgs),
+                input_c2ws=np.stack([cam.c2w for cam in input_cams]),
+                input_intrin=np.stack([cam.intrins for cam in input_cams]),
+                aux_cam_ids=[cam.id for cam in aux_cams[frame_id]],
+                aux_masks=np.stack(aux_masks),
+                aux_imgs=np.stack(aux_imgs),
+                aux_c2ws=np.stack([cam.c2w for cam in aux_cams[frame_id]]),
+                aux_intrin=np.stack([cam.intrins for cam in aux_cams[frame_id]]),
+            )
+            samples.append(s.write())
+
+        if len(samples) < self.c.num_frames:
+            logger.error(
+                f"too many dropped frames to achieve"
+                f"desired number of samples! Capture: {cap.folder}"
+            )
+
+        pbar.update(1)
+        return samples[: self.c.num_frames]
 
     def build(self):
         captures = self._split_data()
@@ -374,16 +382,25 @@ class DatasetBuilder:
         )
 
         tqdm.set_lock(Lock())
-        pbar = tqdm(total=len(captures["train"] * self.c.num_frames))
 
-        with ThreadPoolExecutor(max_workers=4) as ex:
-            futures = [
-                ex.submit(self._create_samples, cap, pbar) for cap in captures["train"]
-            ]
-            for future in as_completed(futures):
-                all_samples.extend(future.result())
+        for key, caps in captures.items():
+            pbar = tqdm(total=len(caps))
+            samples = []
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                futures = [ex.submit(self._create_samples, cap, pbar) for cap in caps]
+                for future in as_completed(futures):
+                    samples.extend(future.result())
 
-        self._create_samples(captures["train"], Path("dataset/train/"))
+            random.shuffle(samples)
+            batched_samples = batched(samples, 10)
+            save_path = Path(f"./dataset/{key}")
+            save_path.mkdir(parents=True, exist_ok=True)
+            for i, batch in enumerate(batched_samples):
+                collected = []
+                for path in batch:
+                    collected.append(np.load(path, allow_pickle=True))
+
+                np.save(save_path / f"shard{i:03d}", collected)
 
 
 def main():
