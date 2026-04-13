@@ -65,7 +65,7 @@ def main():
         frame_ids = [
             int(frame["frame_id"]) for frame in csv.DictReader(res.text.splitlines())
         ]
-        frame_id = 43765
+        frame_id = 67036
         # frame_id = frame_ids[len(frame_ids) // 2]
 
     print(f"Capture: {capture.folder}, frame: {frame_id}")

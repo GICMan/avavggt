@@ -163,7 +163,7 @@ class Camera:
                 self.masks[frame_id] = np.asarray(resized_mask)
             except KeyError:
                 logger.warning(
-                    f"Frame id could not be found {self.source.folder}/{self.id}/{frame_id:006d}"
+                    f"Frame id could not be found {self.cap.folder}/{self.id}/{frame_id:006d}"
                 )
 
         return True
@@ -286,8 +286,10 @@ class DatasetBuilder:
             closest_point = proj[:, None] * dir_vec[None, :]
             distances = np.linalg.norm(cam_pos - closest_point, axis=1)
             min_idx = np.argmin(distances)
+            # ensure the same camera isn't picked again
+            cam_pos[min_idx] = [0, 0, np.inf]
             input_cams.append(cams[min_idx])
-            remaining_cams.pop(min_idx)
+            remaining_cams.remove(cams[min_idx])
 
         logger.info("input cameras selected:")
         logger.info([cam.id for cam in input_cams])
@@ -317,7 +319,7 @@ class DatasetBuilder:
             for cam in c:
                 cam.add_frame_ids([frame_id])
 
-        dl_pbar = tqdm(total=len(filtered_remaining) // 2 + 6)
+        dl_pbar = tqdm(total=len(filtered_remaining) + 6)
         for cam in cams:
             if cam.fetch(cache=self.c.cache):
                 dl_pbar.update(1)
@@ -341,7 +343,7 @@ class DatasetBuilder:
             except KeyError:
                 # randomly pick new frames until on is found
                 # that has not been choosen yet
-                logger.warning("frame not found, skipping and picking new")
+                logger.warning("frame not found")
                 # new_frame_id = random.choice(frame_ids)
                 # while new_frame_id in sampled_frames:
                 #     new_frame_id = random.choice(frame_ids)
