@@ -7,6 +7,7 @@ import sys
 import io
 import zipfile
 import requests
+import time
 
 from typing import Dict, List
 from dataclasses import dataclass
@@ -110,12 +111,18 @@ class Camera:
         self.frame_ids = self.frame_ids + frame_ids
 
     def _fetch(self, asset, path: Path | None):
-        with self.cap.get(f"{asset}/cam{self.id}.zip") as res:
-            if path is not None:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                with open(path, "wb") as f:
-                    f.write(res.content)
-            return zipfile.ZipFile(io.BytesIO(res.content))
+        while True:
+            try:
+                with self.cap.get(f"{asset}/cam{self.id}.zip") as res:
+                    res.raise_for_status()
+                    if path is not None:
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        with open(path, "wb") as f:
+                            f.write(res.content)
+                    return zipfile.ZipFile(io.BytesIO(res.content))
+            except requests.exceptions.HTTPError as e:
+                logger.error(f"fetch failed: {e}")
+                time.sleep(10)
 
     def fetch(self, cache=True):
         """Fetch the zip file for the camera images and segments and cache it to disk"""
@@ -126,7 +133,7 @@ class Camera:
             img_cache = Path(f"./tmp/{self.cap.folder}/images/cam{self.id}.zip")
             try:
                 img_zip = zipfile.ZipFile(img_cache)
-            except FileNotFoundError:
+            except FileNotFoundError, zipfile.BadZipfile:
                 img_zip = self._fetch("image", img_cache)
 
             seg_cache = Path(f"./tmp/{self.cap.folder}/segmentation/cam{self.id}.zip")
@@ -245,10 +252,18 @@ class DatasetBuilder:
 
         # note that we use the head pose in the first frame as it is
         # expected to be somewhat neutral, forward facing.
-        # be sure to pad frame_id with zeros in file name
-        with head_pose_zip.open(f"{frame_ids[0]:06d}.txt") as f:
-            head2world = np.vstack([np.loadtxt(f), np.asarray([0, 0, 0, 1])])
-        logger.info(f"head pose retrieved")
+        # be sure to pad frame_id with zeros in file name.
+        # Sometimes chunks frames were removed, so we brute force until we find
+        # some.
+        for frame_id in frame_ids:
+            try:
+                with head_pose_zip.open(f"{frame_id:06d}.txt") as f:
+                    head2world = np.vstack([np.loadtxt(f), np.asarray([0, 0, 0, 1])])
+                logger.info(f"head pose retrieved")
+                break
+            except KeyError:
+                frame_ids.remove(frame_id)
+                logger.warning("frame_id not found")
 
         w2h_rot = head2world[:3, :3].T
         w2h_transl = -w2h_rot @ head2world[:3, 3]
@@ -287,7 +302,7 @@ class DatasetBuilder:
             distances = np.linalg.norm(cam_pos - closest_point, axis=1)
             min_idx = np.argmin(distances)
             # ensure the same camera isn't picked again
-            cam_pos[min_idx] = [0, 0, np.inf]
+            cam_pos[min_idx] = [0, 0, 1_000_000]
             input_cams.append(cams[min_idx])
             remaining_cams.remove(cams[min_idx])
 

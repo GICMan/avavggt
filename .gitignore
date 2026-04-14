@@ -1,8 +1,10 @@
 .DS_Store
 .dev/
 tmp/
+dataset/
 ava-256/
 outputs/
+vggt/
 
 256_ids.csv
 face_topology.obj
