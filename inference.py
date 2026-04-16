@@ -83,7 +83,7 @@ def main():
     imgs = torch.from_numpy(sample.input_imgs)
     imgs = imgs.permute(0, 3, 1, 2).unsqueeze(0).to(device) / 255.0
     with torch.no_grad():
-        extrinsics = model(imgs)
+        extrinsics = model(imgs)[0]
 
     for i, cam_ext in enumerate(extrinsics.cpu().numpy()):
         # inverse, because the extrinsic matrix is given as cam FROM world

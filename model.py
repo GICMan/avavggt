@@ -76,7 +76,7 @@ class AvaVGGT(nn.Module):
 
         point_map, oriented_extrinsics = unproject_maps(depth, extrinsics, intrinsics)
 
-        return oriented_extrinsics
+        return point_map, oriented_extrinsics
 
 
 def decode_cameras(
@@ -87,7 +87,7 @@ def decode_cameras(
 
     Args:
         camera_encodings (torch.Tensor): encoded camera parameters
-            with expected shape of (1, N, 9) where 1 is the batch size,
+            with expected shape of (B, N, 9) where B is the batch size,
             N is the number of views, and 9 is a vector containing an
             absolute position 3 vector, a 4 vector rotation
             quaternion and a 2 vector containing the horizontal and vertical
@@ -96,39 +96,42 @@ def decode_cameras(
             to calculate the intrinsic matrix values. Assumed to be the same
             for all images.
     Returns:
-        extrinsics (torch.Tensor): the world-to-camera matrices with shape (N, 4, 3)
-        intrinsics (torch.Tensor): the camera parameters with shape (N, 3, 3)
+        extrinsics (torch.Tensor): the world-to-camera matrices with shape
+            (B, N, 3, 4)
+        intrinsics (torch.Tensor): the camera parameters with shape (B, N, 3, 3)
     """
-    transl_vec = camera_encodings[0, :, :3]
+    batch_size, num_views, _ = camera_encodings.shape
+    transl_vec = camera_encodings[..., :3]
+    flat_encodings = camera_encodings.reshape(-1, camera_encodings.shape[-1])
 
     # carefully creating the quat object based on the specified format
     # of the values predicted by the model
     rot_quat = quatorch.Quaternion(
-        w=camera_encodings[0, :, 6],
-        x=camera_encodings[0, :, 3],
-        y=camera_encodings[0, :, 4],
-        z=camera_encodings[0, :, 5],
+        w=flat_encodings[:, 6],
+        x=flat_encodings[:, 3],
+        y=flat_encodings[:, 4],
+        z=flat_encodings[:, 5],
     )
-    rot_mat = rot_quat.normalize().to_rotation_matrix()
+    rot_mat = (
+        rot_quat.normalize().to_rotation_matrix().reshape(batch_size, num_views, 3, 3)
+    )
 
     extrinsics = torch.cat([rot_mat, transl_vec.unsqueeze(-1)], dim=-1)
 
-    fov_y, fov_x = camera_encodings[0, :, 7], camera_encodings[0, :, 8]
+    fov_y, fov_x = camera_encodings[..., 7], camera_encodings[..., 8]
     height, width = img_size
     fy = (height / 2.0) / torch.tan(fov_y / 2.0)
     fx = (width / 2.0) / torch.tan(fov_x / 2.0)
 
-    num_views = camera_encodings.shape[1]
-
     intrinsics = torch.zeros(
-        num_views, 3, 3, device=device, dtype=camera_encodings.dtype
+        batch_size, num_views, 3, 3, device=device, dtype=camera_encodings.dtype
     )
 
-    intrinsics[:, 0, 0] = fx
-    intrinsics[:, 1, 1] = fy
-    intrinsics[:, 0, 2] = width / 2.0
-    intrinsics[:, 1, 2] = height / 2.0
-    intrinsics[:, 2, 2] = 1.0
+    intrinsics[..., 0, 0] = fx
+    intrinsics[..., 1, 1] = fy
+    intrinsics[..., 0, 2] = width / 2.0
+    intrinsics[..., 1, 2] = height / 2.0
+    intrinsics[..., 2, 2] = 1.0
 
     return extrinsics, intrinsics
 
@@ -143,61 +146,65 @@ def unproject_maps(
     correctly orient the world coordinate frame.
 
     Args:
-        depth_map (torch.Tensor): The depth maps with expected shape (1, N, S, S, 1)
-            where 1 is the batch size, N is the number of views, S is the image size
+        depth_map (torch.Tensor): The depth maps with expected shape (B, N, S, S, 1)
+            where B is the batch size, N is the number of views, S is the image size
             (square), and the final 1 is just there for some reason
         extrinsics (torch.Tensor): Extrinsic camera parameters as a standard world-to-camera
-            matrix, expected shape of (N, 4, 3)
+            matrix, expected shape of (B, N, 3, 4)
         intrinsics (torch.Tensor): Intrinsic camera parameters as standard matrix,
-            expected shape of (N, 3, 3)
+            expected shape of (B, N, 3, 3)
 
     Returns:
-        point_map (torch.Tensor): Point maps with shape (N, S, S, 3)
-            where N is the number of views S is the image size and 3
-            is the 3D coordinates
+        point_map (torch.Tensor): Point maps with shape (B, N, S, S, 3)
+            where B is the batch size, N is the number of views, S is the
+            image size and 3 is the 3D coordinates
         oriented_extrinsics (torch.Tensor): Camera extrinsics in the oriented coordinate
-            frame with shape (6, 3, 3)
+            frame with shape (B, N, 3, 4)
     """
     device = depth_map.device
 
     # convert depth maps to points in the local camera coordinate frame
-    _, num_views, height, width, _ = depth_map.shape
-    z = depth_map.view(num_views, height, width)
+    batch_size, num_views, height, width, _ = depth_map.shape
+    z = depth_map.squeeze(-1)
 
     # we add extra dimensions to enable broadcasting
-    fx = intrinsics[:, 0, 0].view(num_views, 1, 1)
-    fy = intrinsics[:, 1, 1].view(num_views, 1, 1)
-    cx = intrinsics[:, 0, 2].view(num_views, 1, 1)
-    cy = intrinsics[:, 1, 2].view(num_views, 1, 1)
+    fx = intrinsics[..., 0, 0].unsqueeze(-1).unsqueeze(-1)
+    fy = intrinsics[..., 1, 1].unsqueeze(-1).unsqueeze(-1)
+    cx = intrinsics[..., 0, 2].unsqueeze(-1).unsqueeze(-1)
+    cy = intrinsics[..., 1, 2].unsqueeze(-1).unsqueeze(-1)
 
-    v_range = torch.arange(height, device=device)
-    u_range = torch.arange(width, device=device)
+    v_range = torch.arange(height, device=device, dtype=depth_map.dtype)
+    u_range = torch.arange(width, device=device, dtype=depth_map.dtype)
 
     v, u = torch.meshgrid(v_range, u_range, indexing="ij")
+    u = u.view(1, 1, height, width)
+    v = v.view(1, 1, height, width)
 
     x = z * (u - cx) / fx
     y = z * (v - cy) / fy
 
     # flatten for fast matrix multiplication
-    cam_points = torch.stack([x, y, z], dim=-1).view(num_views, -1, 3)
+    cam_points = torch.stack([x, y, z], dim=-1).reshape(batch_size, num_views, -1, 3)
 
     # find the camera centers in the world coordinate frame
     # rotation matrix is orthogonal so it's transpose it
     # it's inverse
-    cam_rot = extrinsics[:, :3, :3]
-    cam_transl = extrinsics[:, :3, 3]
+    cam_rot = extrinsics[..., :3, :3]
+    cam_transl = extrinsics[..., :3, 3]
 
-    world_points = (cam_points - cam_transl.unsqueeze(1)) @ cam_rot
+    world_points = (cam_points - cam_transl.unsqueeze(-2)) @ cam_rot
 
-    oriented_extrinsics, orientation_matrix = orient(
-        cam_rot.unsqueeze(0), cam_transl.unsqueeze(0)
+    oriented_extrinsics, orientation_matrix = orient(cam_rot, cam_transl)
+    linear = orientation_matrix[:, :3, :3]
+    translation = orientation_matrix[:, :3, 3]
+
+    oriented_points = world_points @ linear.transpose(-1, -2).unsqueeze(1)
+    oriented_points = oriented_points + translation[:, None, None, :]
+
+    return (
+        oriented_points.reshape(batch_size, num_views, height, width, 3),
+        oriented_extrinsics,
     )
-    linear = orientation_matrix[0, :3, :3]
-    translation = orientation_matrix[0, :3, 3]
-
-    oriented_points = world_points @ linear.T.unsqueeze(0) + translation.view(1, 1, -1)
-
-    return oriented_points.view(num_views, height, width, 3), oriented_extrinsics[0]
 
 
 def extract_module(state_dict: Dict[str, torch.Tensor], name: str):

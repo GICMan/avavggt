@@ -16,15 +16,12 @@ def orient(
     Args:
         cam_rot: world-to-camera rotation matrices with shape (B, N, 3, 3)
         cam_transl: world-to-camera translation vectors with shape (B, N, 3)
-        return_matrix: when True, also return the 4x4 similarity transform
-            that maps points from the original world frame into the oriented
-            world frame.
 
     Returns:
         Oriented world-to-camera extrinsics with shape (B, N, 3, 4).
-        Returns a tensor with shape
-        (B, 4, 4) whose upper-left 3x3 block is the scaled orientation matrix
-        and whose final column is the orientation translation.
+        Also returns a tensor with shape (B, 4, 4) whose upper-left 3x3
+        block is the scaled orientation matrix and whose final column is
+        the orientation translation.
     """
     if cam_rot.ndim != 4 or cam_rot.shape[-2:] != (3, 3):
         raise ValueError(
