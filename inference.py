@@ -66,14 +66,6 @@ def main():
             scale=0.1,
             wxyz=c2w_transf.rotation().wxyz,
         )
-    # server.scene.add_image(
-    #     f"/inputs/{i}/img",
-    #     image=sample.input_imgs[i],
-    #     position=c2w[:3, 3] * 0.01,
-    #     wxyz=transforms.SO3.from_matrix(c2w[:3, :3]).wxyz,
-    #     render_height=518 * 0.002,
-    #     render_width=518 * 0.002,
-    # )
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = AvaVGGT().to(device)
@@ -83,11 +75,22 @@ def main():
     imgs = torch.from_numpy(sample.input_imgs)
     imgs = imgs.permute(0, 3, 1, 2).unsqueeze(0).to(device) / 255.0
     with torch.no_grad():
-        extrinsics = model(imgs)[0]
+        point_cloud, extrinsics = model(imgs)
 
-    for i, cam_ext in enumerate(extrinsics.cpu().numpy()):
+    for i in range(6):
         # inverse, because the extrinsic matrix is given as cam FROM world
-        transform = viser.transforms.SE3.from_matrix(cam_ext).inverse()
+        transform = viser.transforms.SE3.from_matrix(
+            extrinsics[0, i].cpu().numpy()
+        ).inverse()
+        point_map = point_cloud[0, i]
+        flat_point_map = point_map.flatten(end_dim=1)
+        server.scene.add_point_cloud(
+            f"head/{i}",
+            points=flat_point_map.cpu().numpy(),
+            colors=torch.tensor([50, 255, 50]).unsqueeze(0).expand(518 * 518, -1),
+            point_shape="circle",
+            point_size=0.001,
+        )
         server.scene.add_camera_frustum(
             f"/outputs/{i}/cam",
             wxyz=transform.rotation().wxyz,
