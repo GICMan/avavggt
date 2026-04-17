@@ -27,7 +27,7 @@ SH_DEGREE = 2
 SH_BASES = (SH_DEGREE + 1) ** 2
 SH_CHANNELS = 3 * SH_BASES
 
-MIN_CONF = 3
+NUM_GAUSSIANS = 100_000
 
 
 class AvaVGGT(nn.Module):
@@ -133,6 +133,8 @@ class AvaVGGT(nn.Module):
 
         agg_features, patch_start_idx = self.aggregator(imgs)
 
+        gs_param_maps = {}
+
         with torch.amp.autocast("cuda", enabled=False):
             camera_encodings = self.camera_head(agg_features)[-1]
 
@@ -143,6 +145,11 @@ class AvaVGGT(nn.Module):
             depth_map, depth_conf = self.depth_head(
                 agg_features, images=imgs, patch_start_idx=patch_start_idx
             )
+
+            point_map, oriented_extrinsics = self._unproject_maps(
+                depth_map, extrinsics, intrinsics
+            )
+            gs_param_maps["means"] = point_map
 
             gs_feature_map = self.gs_feature_head(
                 agg_features, images=imgs, patch_start_idx=patch_start_idx
@@ -157,7 +164,9 @@ class AvaVGGT(nn.Module):
             rotation_map = self.gs_proj_layers["rotation"](flat_gs_feature_map)
             rotations = rotation_map.permute(0, 2, 3, 1)
             rotations = functional.normalize(rotations, dim=-1)
-            rotations = rotations.reshape(batch_size, num_views, height, width, 4)
+            gs_param_maps["rotations"] = rotations.reshape(
+                batch_size, num_views, height, width, 4
+            )
             # we may need standardize this because two different quats can
             # represent the same rotation which could lead to unstable training
 
@@ -166,12 +175,16 @@ class AvaVGGT(nn.Module):
             scales = functional.softplus(scales)
             # may need to add a min scale if we find them disappearing
             # or clamping if they are exploading
-            scales = scales.reshape(batch_size, num_views, height, width, 3)
+            gs_param_maps["scales"] = scales.reshape(
+                batch_size, num_views, height, width, 3
+            )
 
             opacity_map = self.gs_proj_layers["opacity"](flat_gs_feature_map)
             opacities = opacity_map.permute(0, 2, 3, 1)
             opacities = functional.sigmoid(opacities)
-            opacities = opacities.reshape(batch_size, num_views, height, width, 1)
+            gs_param_maps["opacties"] = opacities.reshape(
+                batch_size, num_views, height, width, 1
+            )
 
             ray_dirs = self._ray_directions(intrinsics, extrinsics)
             flat_ray_dirs = ray_dirs.permute(0, 1, 4, 2, 3).reshape(
@@ -184,14 +197,30 @@ class AvaVGGT(nn.Module):
             sh_coeffs = self.sh_fusion_layer(
                 torch.cat([flat_gs_feature_map, rgb_features, ray_features], dim=1)
             )
+            gs_param_maps["sh_coeffs"] = sh_coeffs.permute(0, 2, 3, 1).reshape(
+                batch_size, num_views, height, width, SH_CHANNELS
+            )
 
-            mask = depth_conf >= MIN_CONF
+        flat_confidence = depth_conf.reshape(batch_size, -1)
 
-        point_map, oriented_extrinsics = self._unproject_maps(
-            depth_map, extrinsics, intrinsics
+        top_confidence, top_indices = torch.topk(
+            flat_confidence, k=NUM_GAUSSIANS, dim=1
         )
 
-        return point_map, oriented_extrinsics
+        # flatten and select the Gaussians with the top confidences
+        gs_params = {
+            param: torch.gather(
+                map.reshape(batch_size, -1, map.shape[-1]),
+                1,
+                top_indices.unsqueeze(-1).expand(-1, -1, map.shape[-1]),
+            )
+            for param, map in gs_param_maps.items()
+        }
+
+        for key, value in gs_params.items():
+            print(f"{key}: {value.shape}")
+
+        return gs_params
 
     def _decode_cameras(
         self,
