@@ -5,6 +5,8 @@ import os
 from dataloader import SampleBatch
 from pathlib import Path
 
+import wandb
+
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -29,11 +31,18 @@ VAL_PATH = "./dataset/val"
 
 BACKBONE_PATH = "./models/vggt.pt"
 
+CHECKPOINT_PATH = "./checkpoints"
+
 BATCH_SIZE = 1
 
-LR = 1e-4
-WEIGHT_DECAY = 1e-2
-EPOCHS = 100
+CONFIG = {
+    "lr": 1e-4,
+    "weight_decay": 1e-2,
+    "epochs": 100,
+    "l_rgb": 0.75,
+    "l_alpha": 0.25,
+    "l_gate": 0.03,
+}
 
 
 def step(model: AvaVGGT, batch: SampleBatch, dev_a, dev_b):
@@ -53,7 +62,7 @@ def step(model: AvaVGGT, batch: SampleBatch, dev_a, dev_b):
 
     (
         render_colors,
-        _,
+        render_alphas,
         _,
     ) = rendering.rasterization(
         means=out["means"],
@@ -70,22 +79,36 @@ def step(model: AvaVGGT, batch: SampleBatch, dev_a, dev_b):
         render_mode="RGB",
     )
 
-    ground_truth = torch.cat(
-        [batch.input_imgs.to(dev_b), batch.aux_imgs.to(dev_b)], dim=1
+    rgb_truth = torch.cat([batch.input_imgs.to(dev_b), batch.aux_imgs.to(dev_b)], dim=1)
+
+    mask_truth = torch.cat(
+        [batch.input_masks.to(dev_b), batch.aux_masks.to(dev_b)], dim=1
     )
 
     loss = nn.L1Loss()
+    rgb_loss = loss(render_colors, rgb_truth.permute(0, 1, 3, 4, 2))
+    alpha_loss = loss(render_alphas, mask_truth.permute(0, 1, 3, 4, 2))
 
-    return loss(render_colors, ground_truth.permute(0, 1, 3, 4, 2))
+    gs_count = torch.count_nonzero(out["opacities"] > 0.05)
+
+    return rgb_loss, alpha_loss, out["gate"].mean(), gs_count
 
 
 def main():
+
     if not torch.cuda.is_available():
         raise RuntimeError("Cuda is required for rendering splats")
 
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     distributed.init_process_group(backend="nccl")
+
+    if local_rank == 0:
+        run = wandb.init(project="AvaVGGT", config=CONFIG)
+        config = run.config
+        logger.info(f"Run ID: {run.id}")
+    else:
+        config = CONFIG
 
     dev_a = torch.device("cuda", local_rank * 2)
     dev_b = torch.device("cuda", local_rank * 2 + 1)
@@ -110,15 +133,25 @@ def main():
     )
 
     val_dataset = AvaDataset(Path(VAL_PATH))
+    val_sampler = data.distributed.DistributedSampler(
+        val_dataset,
+        num_replicas=world_size,
+        rank=local_rank,
+        shuffle=False,
+    )
     val_loader: data.DataLoader[SampleBatch] = data.DataLoader(
         val_dataset,
         batch_size=BATCH_SIZE,
         shuffle=False,
+        sampler=val_sampler,
         num_workers=4,
         pin_memory=dev_a,
         persistent_workers=True,
         collate_fn=SampleBatch.collate,
     )
+
+    checkpoint_dir = Path(CHECKPOINT_PATH)
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
     model = AvaVGGT(dev_a, dev_b)
     model.load_backbone(BACKBONE_PATH)
@@ -127,30 +160,83 @@ def main():
 
     optimizer = optim.AdamW(
         (p for p in model_ddp.parameters() if p.requires_grad),
-        lr=LR,
-        weight_decay=WEIGHT_DECAY,
+        lr=config["lr"],
+        weight_decay=config["weight_decay"],
     )
 
     scheduler = optim.lr_scheduler.CosineAnnealingLR(
         optimizer,
-        T_max=EPOCHS,
+        T_max=config["epochs"],
     )
 
+    if local_rank == 0:
+        run.watch(model_ddp, log_freq=100)
+
+    curr_step = 0
     pbar = tqdm(train_loader, disable=(local_rank != 0))
-    for epoch in trange(EPOCHS):
+    for epoch in trange(config["epochs"], disable=(local_rank != 0)):
         train_sampler.set_epoch(epoch)
 
+        epoch_loss = 0
         for batch_index, batch in enumerate(pbar):
             optimizer.zero_grad(set_to_none=True)
 
-            loss = step(model_ddp, batch, dev_a, dev_b)
+            rgb_loss, alpha_loss, gate_loss, gs_count = step(
+                model_ddp, batch, dev_a, dev_b
+            )
+            loss = (
+                config["l_rgb"] * rgb_loss
+                + config["l_alpha"] * alpha_loss
+                + config["l_gate"] * gate_loss
+            )
+
             loss.backward()
             optimizer.step()
 
-            if local_rank == 0:
+            epoch_loss += loss
+
+            if local_rank == 0 and curr_step % 100 == 0:
+                run.log(
+                    {
+                        "epoch": epoch,
+                        "gs-count": gs_count.item(),
+                        "step-loss": loss.item(),
+                        "rgb-loss": rgb_loss.item(),
+                        "alpha-loss": alpha_loss.item(),
+                        "gate-loss": gate_loss.item(),
+                    },
+                    step=curr_step,
+                )
                 pbar.set_description(f"Loss: {loss.item()}")
 
+            curr_step += 1
+
         scheduler.step()
+
+        if local_rank == 0:
+
+            with torch.no_grad():
+                val_loss = 0
+
+                for batch in val_loader:
+                    pass
+
+            run.log(
+                {"epoch": epoch, "epoch-loss": epoch_loss},
+                step=curr_step,
+            )
+            torch.save(checkpoint, checkpoint_dir / f"checkpoint_last.pt")
+
+        if local_rank == 0 and epoch % 8 == 0:
+            checkpoint = {
+                "model": model.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "scheduler": scheduler.state_dict(),
+                "epoch": epoch,
+                "wandb_run_id": run.id,
+            }
+
+            torch.save(checkpoint, checkpoint_dir / f"checkpoint{epoch:03d}.pt")
 
     distributed.destroy_process_group()
 

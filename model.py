@@ -78,7 +78,7 @@ class AvaVGGT(nn.Module):
         gs_proj_dim = {
             "rotation": 4,  # 4d quats
             "scale": 3,  # anisotropic scale
-            "opacity": 1,  # scaler
+            "opacity": 2,  # one for straight opacity the other one for "gate"
         }
 
         self.gs_proj_layers = nn.ModuleDict(
@@ -171,7 +171,7 @@ class AvaVGGT(nn.Module):
                     camera_encodings, img_size=(IMG_SIZE, IMG_SIZE), device=self.dev_a
                 )
 
-                depth_map, depth_conf = self.depth_head(
+                depth_map, _ = self.depth_head(
                     agg_features,
                     images=imgs,
                     patch_start_idx=patch_start_idx,
@@ -185,15 +185,6 @@ class AvaVGGT(nn.Module):
                     self.dev_b, non_blocking=True
                 )
                 gs_param_maps["means"] = point_map.to(self.dev_b, non_blocking=True)
-
-                conf_scales = depth_conf.view(batch_size, num_views, -1).quantile(
-                    0.9, dim=-1, keepdim=True
-                )
-                scaled_conf = depth_conf / conf_scales.unsqueeze(-1)
-                flat_confidence = scaled_conf.reshape(batch_size, -1)
-
-                _, top_indices = torch.topk(flat_confidence, k=NUM_GAUSSIANS, dim=1)
-                top_indices = top_indices.to(self.dev_b, non_blocking=True)
 
                 agg_features_b = [feat.to(self.dev_b) for feat in agg_features]
 
@@ -232,9 +223,8 @@ class AvaVGGT(nn.Module):
             opacity_map = self.gs_proj_layers["opacity"](flat_gs_feature_map)
             opacities = opacity_map.permute(0, 2, 3, 1)
             opacities = functional.sigmoid(opacities)
-            gs_param_maps["opacities"] = opacities.reshape(
-                batch_size, num_views, height, width, 1
-            )
+            opacities = opacities.reshape(batch_size, num_views, height, width, 2)
+            gs_param_maps["opacities"] = opacities.prod(dim=-1, keepdim=True)
 
             ray_dirs = self._ray_directions(intrinsics, oriented_extrinsics)
             flat_ray_dirs = ray_dirs.permute(0, 1, 4, 2, 3).reshape(
@@ -251,13 +241,8 @@ class AvaVGGT(nn.Module):
                 batch_size, num_views, height, width, SH_CHANNELS
             )
 
-        # flatten and select the Gaussians with the top confidences
         gs_params = {
-            param: torch.gather(
-                map.reshape(batch_size, -1, map.shape[-1]),
-                1,
-                top_indices.unsqueeze(-1).expand(-1, -1, map.shape[-1]),
-            )
+            param: map.reshape(batch_size, -1, map.shape[-1])
             for param, map in gs_param_maps.items()
         }
 
@@ -265,6 +250,7 @@ class AvaVGGT(nn.Module):
             **gs_params,
             "extrinsics": oriented_extrinsics,
             "intrinsics": intrinsics,
+            "gate": opacities[..., 1],
         }
 
     def _decode_cameras(
