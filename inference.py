@@ -1,3 +1,4 @@
+from model import IMG_SIZE
 import argparse
 import time
 
@@ -9,6 +10,8 @@ import torch
 import numpy as np
 import viser
 import viser.transforms as transforms
+import nerfview
+import gsplat.rendering as rendering
 
 from model import AvaVGGT
 
@@ -66,6 +69,14 @@ def main():
             scale=0.1,
             wxyz=c2w_transf.rotation().wxyz,
         )
+        server.scene.add_image(
+            f"/inputs/{i}/image",
+            image=sample.input_imgs[i],
+            position=c2w_transf.translation(),
+            wxyz=c2w_transf.rotation().wxyz,
+            render_width=IMG_SIZE * 0.001,
+            render_height=IMG_SIZE * 0.001,
+        )
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = AvaVGGT().to(device)
@@ -75,22 +86,16 @@ def main():
     imgs = torch.from_numpy(sample.input_imgs)
     imgs = imgs.permute(0, 3, 1, 2).unsqueeze(0).to(device) / 255.0
     with torch.no_grad():
-        point_cloud, extrinsics = model(imgs)
+        gs_params = model(imgs)
+
+    for param, val in gs_params.items():
+        print(f"Mean {param}: {val.mean()}")
 
     for i in range(6):
         # inverse, because the extrinsic matrix is given as cam FROM world
         transform = viser.transforms.SE3.from_matrix(
-            extrinsics[0, i].cpu().numpy()
+            gs_params["extrinsics"][0, i].cpu().numpy()
         ).inverse()
-        point_map = point_cloud[0, i]
-        flat_point_map = point_map.flatten(end_dim=1)
-        server.scene.add_point_cloud(
-            f"head/{i}",
-            points=flat_point_map.cpu().numpy(),
-            colors=torch.tensor([50, 255, 50]).unsqueeze(0).expand(518 * 518, -1),
-            point_shape="circle",
-            point_size=0.001,
-        )
         server.scene.add_camera_frustum(
             f"/outputs/{i}/cam",
             wxyz=transform.rotation().wxyz,
@@ -100,6 +105,48 @@ def main():
             scale=0.1,
             color=(50, 50, 255),
         )
+
+    @torch.no_grad()
+    def render_fn(
+        camera_state: nerfview.CameraState,
+        render_tab_state: nerfview.RenderTabState,
+    ):
+        if render_tab_state.preview_render:
+            width = render_tab_state.render_width
+            height = render_tab_state.render_height
+        else:
+            width = render_tab_state.viewer_width
+            height = render_tab_state.viewer_height
+
+        c2w = torch.from_numpy(camera_state.c2w).float().to(device)
+        w2c = c2w.inverse()
+
+        intrinsics = (
+            torch.from_numpy(camera_state.get_K((width, height))).float().to(device)
+        )
+
+        (
+            render_colors,
+            _,
+            _,
+        ) = rendering.rasterization(
+            means=gs_params["means"],
+            quats=gs_params["rotations"],
+            scales=gs_params["scales"],
+            opacities=gs_params["opacities"].squeeze(-1),
+            colors=gs_params["sh_coeffs"].view(1, 1, -1, 9, 3),
+            viewmats=w2c.unsqueeze(0).unsqueeze(0),
+            Ks=intrinsics.unsqueeze(0).unsqueeze(0),
+            width=width,
+            height=height,
+            sh_degree=2,
+            packed=False,
+            render_mode="RGB",
+        )
+
+        return render_colors[0, 0, ..., 0:3].clamp(0, 1).cpu().numpy()
+
+    nerfview.Viewer(server, render_fn=render_fn, mode="rendering")
 
     try:
         while True:

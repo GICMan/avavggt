@@ -12,6 +12,10 @@ dependencies = [
     "trimesh>=4.11.5",
     "viser>=1.0.26",
     "vggt",
+    "gsplat>=1.5.3",
+    "quatorch>=0.2.1",
+    "nerfview>=0.1.3",
+    "kornia>=0.8.2",
 ]
 
 [tool.uv.sources]

@@ -20,14 +20,17 @@ IMG_SIZE = 518
 PATCH_SIZE = 14
 EMBED_DIM = 1024
 
-GS_FEATURE_DIM = 256
-GS_PROJ_HIDDEN_CHAN = 128
+GS_FEATURE_DIM = 128
+GS_PROJ_HIDDEN_CHAN = 64
+SH_FEATURE_DIM = 32
 
 SH_DEGREE = 2
 SH_BASES = (SH_DEGREE + 1) ** 2
 SH_CHANNELS = 3 * SH_BASES
 
-NUM_GAUSSIANS = 100_000
+NUM_GAUSSIANS = 1_000_000
+
+GS_SCALE = 0.001
 
 
 class AvaVGGT(nn.Module):
@@ -53,7 +56,7 @@ class AvaVGGT(nn.Module):
 
         self.gs_feature_head = DPTHead(
             dim_in=2 * EMBED_DIM,
-            output_dim=GS_FEATURE_DIM,
+            features=GS_FEATURE_DIM,
             feature_only=True,
         )
 
@@ -87,21 +90,26 @@ class AvaVGGT(nn.Module):
         # the sh prediction layers fuse rgb information, with ray viewing
         # direction information and the underlying Gaussian geometric features
         self.rgb_encoder = nn.Sequential(
-            nn.Conv2d(3, GS_FEATURE_DIM // 2, kernel_size=3, padding=1),
+            nn.Conv2d(3, SH_FEATURE_DIM // 2, kernel_size=3, padding=1),
             nn.GELU(),
-            nn.Conv2d(GS_FEATURE_DIM // 2, GS_FEATURE_DIM, kernel_size=3, padding=1),
+            nn.Conv2d(SH_FEATURE_DIM // 2, SH_FEATURE_DIM, kernel_size=3, padding=1),
         )
 
         # use a kernel size of 1 because we mostly just want to do a pixel wise
         # linear transformation and don't really care about rays in the neighborhood
         self.ray_encoder = nn.Sequential(
-            nn.Conv2d(3, GS_FEATURE_DIM // 2, kernel_size=1),
+            nn.Conv2d(3, SH_FEATURE_DIM // 2, kernel_size=1),
             nn.GELU(),
-            nn.Conv2d(GS_FEATURE_DIM // 2, GS_FEATURE_DIM, kernel_size=1),
+            nn.Conv2d(SH_FEATURE_DIM // 2, SH_FEATURE_DIM, kernel_size=1),
         )
 
         self.sh_fusion_layer = nn.Sequential(
-            nn.Conv2d(GS_FEATURE_DIM * 3, GS_FEATURE_DIM, kernel_size=3, padding=1),
+            nn.Conv2d(
+                GS_FEATURE_DIM + 2 * SH_FEATURE_DIM,
+                GS_FEATURE_DIM,
+                kernel_size=3,
+                padding=1,
+            ),
             nn.GELU(),
             nn.Conv2d(GS_FEATURE_DIM, GS_FEATURE_DIM, kernel_size=3, padding=1),
             nn.GELU(),
@@ -120,6 +128,9 @@ class AvaVGGT(nn.Module):
         depth_head_state_dict = self._extract_module(vggt_state_dict, "depth_head")
         self.depth_head.load_state_dict(depth_head_state_dict)
 
+        for module in (self.aggregator, self.camera_head, self.depth_head):
+            module.requires_grad_(False)
+
         logger.info("loaded backbone state dicts")
 
     def forward(self, imgs: torch.Tensor):
@@ -131,28 +142,36 @@ class AvaVGGT(nn.Module):
 
         batch_size, num_views, _, width, height = imgs.shape
 
-        agg_features, patch_start_idx = self.aggregator(imgs)
+        with torch.no_grad():
+            agg_features, patch_start_idx = self.aggregator(imgs)
 
         gs_param_maps = {}
 
         with torch.amp.autocast("cuda", enabled=False):
-            camera_encodings = self.camera_head(agg_features)[-1]
+            with torch.no_grad():
+                camera_encodings = self.camera_head(agg_features)[-1]
 
-            extrinsics, intrinsics = self._decode_cameras(
-                camera_encodings, img_size=(IMG_SIZE, IMG_SIZE), device=device
-            )
+                extrinsics, intrinsics = self._decode_cameras(
+                    camera_encodings, img_size=(IMG_SIZE, IMG_SIZE), device=device
+                )
 
-            depth_map, depth_conf = self.depth_head(
-                agg_features, images=imgs, patch_start_idx=patch_start_idx
-            )
+                depth_map, depth_conf = self.depth_head(
+                    agg_features,
+                    images=imgs,
+                    patch_start_idx=patch_start_idx,
+                    frames_chunk_size=2,
+                )
 
-            point_map, oriented_extrinsics = self._unproject_maps(
-                depth_map, extrinsics, intrinsics
-            )
-            gs_param_maps["means"] = point_map
+                point_map, oriented_extrinsics = self._unproject_maps(
+                    depth_map, extrinsics, intrinsics
+                )
+                gs_param_maps["means"] = point_map
 
             gs_feature_map = self.gs_feature_head(
-                agg_features, images=imgs, patch_start_idx=patch_start_idx
+                agg_features,
+                images=imgs,
+                patch_start_idx=patch_start_idx,
+                frames_chunk_size=2,
             )
 
             # flatten the batch and frame dimension to project and
@@ -172,7 +191,7 @@ class AvaVGGT(nn.Module):
 
             scale_map = self.gs_proj_layers["scale"](flat_gs_feature_map)
             scales = scale_map.permute(0, 2, 3, 1)
-            scales = functional.softplus(scales)
+            scales = functional.softplus(scales) * GS_SCALE
             # may need to add a min scale if we find them disappearing
             # or clamping if they are exploading
             gs_param_maps["scales"] = scales.reshape(
@@ -182,7 +201,7 @@ class AvaVGGT(nn.Module):
             opacity_map = self.gs_proj_layers["opacity"](flat_gs_feature_map)
             opacities = opacity_map.permute(0, 2, 3, 1)
             opacities = functional.sigmoid(opacities)
-            gs_param_maps["opacties"] = opacities.reshape(
+            gs_param_maps["opacities"] = opacities.reshape(
                 batch_size, num_views, height, width, 1
             )
 
@@ -201,11 +220,13 @@ class AvaVGGT(nn.Module):
                 batch_size, num_views, height, width, SH_CHANNELS
             )
 
-        flat_confidence = depth_conf.reshape(batch_size, -1)
-
-        top_confidence, top_indices = torch.topk(
-            flat_confidence, k=NUM_GAUSSIANS, dim=1
+        conf_scales = depth_conf.view(batch_size, num_views, -1).quantile(
+            0.9, dim=-1, keepdim=True
         )
+        scaled_conf = depth_conf / conf_scales.unsqueeze(-1)
+        flat_confidence = scaled_conf.reshape(batch_size, -1)
+
+        _, top_indices = torch.topk(flat_confidence, k=NUM_GAUSSIANS, dim=1)
 
         # flatten and select the Gaussians with the top confidences
         gs_params = {
@@ -217,10 +238,11 @@ class AvaVGGT(nn.Module):
             for param, map in gs_param_maps.items()
         }
 
-        for key, value in gs_params.items():
-            print(f"{key}: {value.shape}")
-
-        return gs_params
+        return {
+            **gs_params,
+            "extrinsics": oriented_extrinsics,
+            "intrinsics": intrinsics,
+        }
 
     def _decode_cameras(
         self,
