@@ -177,7 +177,10 @@ def main():
     for epoch in trange(config["epochs"], disable=(local_rank != 0)):
         train_sampler.set_epoch(epoch)
 
-        epoch_loss = 0
+        model.train()
+
+        epoch_loss = torch.tensor(0, device=dev_b)
+        num_batches = torch.tensor(0, device=dev_b)
         for batch_index, batch in enumerate(pbar):
             optimizer.zero_grad(set_to_none=True)
 
@@ -194,6 +197,7 @@ def main():
             optimizer.step()
 
             epoch_loss += loss
+            num_batches += 1
 
             if local_rank == 0 and curr_step % 100 == 0:
                 run.log(
@@ -211,23 +215,33 @@ def main():
 
             curr_step += 1
 
+        distributed.all_reduce(epoch_loss, op=distributed.ReduceOp.SUM)
+        distributed.all_reduce(num_batches, op=distributed.ReduceOp.SUM)
+
         scheduler.step()
 
+        with torch.no_grad():
+            model.eval()
+            val_loss = torch.tensor(0, device=dev_b)
+            num_val_batches = torch.tensor(0, device=dev_b)
+
+            for batch in val_loader:
+                rgb_loss, alpha_loss, gate_loss, gs_count = step(
+                    model_ddp, batch, dev_a, dev_b
+                )
+                loss = (
+                    config["l_rgb"] * rgb_loss
+                    + config["l_alpha"] * alpha_loss
+                    + config["l_gate"] * gate_loss
+                )
+
+                val_loss += loss
+                num_val_batches += 1
+
+            distributed.all_reduce(val_loss, op=distributed.ReduceOp.SUM)
+            distributed.all_reduce(num_val_batches, op=distributed.ReduceOp.SUM)
+
         if local_rank == 0:
-
-            with torch.no_grad():
-                val_loss = 0
-
-                for batch in val_loader:
-                    pass
-
-            run.log(
-                {"epoch": epoch, "epoch-loss": epoch_loss},
-                step=curr_step,
-            )
-            torch.save(checkpoint, checkpoint_dir / f"checkpoint_last.pt")
-
-        if local_rank == 0 and epoch % 8 == 0:
             checkpoint = {
                 "model": model.state_dict(),
                 "optimizer": optimizer.state_dict(),
@@ -235,7 +249,17 @@ def main():
                 "epoch": epoch,
                 "wandb_run_id": run.id,
             }
+            run.log(
+                {
+                    "epoch": epoch,
+                    "epoch-loss": epoch_loss / num_batches,
+                    "val-loss": val_loss / num_val_batches,
+                },
+                step=curr_step,
+            )
+            torch.save(checkpoint, checkpoint_dir / "checkpoint_last.pt")
 
+        if local_rank == 0 and epoch % 8 == 0:
             torch.save(checkpoint, checkpoint_dir / f"checkpoint{epoch:03d}.pt")
 
     distributed.destroy_process_group()
