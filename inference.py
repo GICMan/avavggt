@@ -78,13 +78,17 @@ def main():
             render_height=IMG_SIZE * 0.001,
         )
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = AvaVGGT().to(device)
-    model.load_backbone("./models/vggt.pt", device)
+    # device = "cuda" if torch.cuda.is_available() else "cpu"
+    dev_a = torch.device("cuda", 0)
+    dev_b = torch.device("cuda", 1)
+    model = AvaVGGT(dev_a, dev_b)
+    checkpoint = torch.load("./checkpoints/checkpoint_last.pt")
+    model.load_state_dict(checkpoint["model"])
+    # model.load_backbone("./models/vggt.pt", device)
 
     # imgs have shape N, H, W, 3
     imgs = torch.from_numpy(sample.input_imgs)
-    imgs = imgs.permute(0, 3, 1, 2).unsqueeze(0).to(device) / 255.0
+    imgs = imgs.permute(0, 3, 1, 2).unsqueeze(0).to(dev_a) / 255.0
     with torch.no_grad():
         gs_params = model(imgs)
 
@@ -118,11 +122,11 @@ def main():
             width = render_tab_state.viewer_width
             height = render_tab_state.viewer_height
 
-        c2w = torch.from_numpy(camera_state.c2w).float().to(device)
+        c2w = torch.from_numpy(camera_state.c2w).float().to(dev_b)
         w2c = c2w.inverse()
 
         intrinsics = (
-            torch.from_numpy(camera_state.get_K((width, height))).float().to(device)
+            torch.from_numpy(camera_state.get_K((width, height))).float().to(dev_b)
         )
 
         (

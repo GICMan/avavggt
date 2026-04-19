@@ -1,5 +1,5 @@
 [project]
-name = "vggt-head"
+name = "AvaVGGT"
 version = "0.1.0"
 description = "Finetuning VGGT for head avatars"
 requires-python = ">=3.14"
@@ -32,6 +32,7 @@ cpu = [
 ]
 gpu = [
   "torch>=2.11.0",
+  "fused-ssim",
 ]
 
 [tool.uv.sources]
@@ -40,6 +41,7 @@ torch = [
   { index = "pytorch-cpu", extra = 'cpu' },
   { index = "pytorch-cu130", extra = 'gpu'},
 ]
+fused-ssim = { git = "https://github.com/rahul-goel/fused-ssim/" }
 
 [[tool.uv.index]]
 name = "pytorch-cpu"

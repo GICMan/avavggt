@@ -72,7 +72,7 @@ class AvaVGGT(nn.Module):
             features=GS_FEATURE_DIM,
             feature_only=True,
         )
-        self.gs_feature_head.to(self.dev_b)
+        self.gs_feature_head.to(self.dev_a)
 
         # map each param to it's dimensionality
         gs_proj_dim = {
@@ -186,15 +186,14 @@ class AvaVGGT(nn.Module):
                 )
                 gs_param_maps["means"] = point_map.to(self.dev_b, non_blocking=True)
 
-                agg_features_b = [feat.to(self.dev_b) for feat in agg_features]
-
-            imgs = imgs.to(self.dev_b, non_blocking=True)
-
             gs_feature_map = self.gs_feature_head(
-                agg_features_b,
+                agg_features,
                 images=imgs,
                 patch_start_idx=patch_start_idx,
             )
+            gs_feature_map = gs_feature_map.to(self.dev_b, non_blocking=True)
+
+            imgs = imgs.to(self.dev_b, non_blocking=True)
 
             # flatten the batch and frame dimension to project and
             # normalize all at once

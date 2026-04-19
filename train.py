@@ -16,6 +16,7 @@ import torch.distributed as distributed
 from tqdm import trange, tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
 import gsplat.rendering as rendering
+from fused_ssim import fused_ssim
 
 from dataloader import AvaDataset
 from model import AvaVGGT
@@ -39,13 +40,15 @@ CONFIG = {
     "lr": 1e-4,
     "weight_decay": 1e-2,
     "epochs": 100,
+    "ssim_epoch": 0,
     "l_rgb": 0.75,
+    "l_ssim": 0.30,
     "l_alpha": 0.25,
-    "l_gate": 0.03,
+    "l_gate": 0.045,
 }
 
 
-def step(model: AvaVGGT, batch: SampleBatch, dev_a, dev_b):
+def step(model: AvaVGGT, batch: SampleBatch, dev_a, dev_b, ssim=False, hist=False):
     batch_size, num_in_views, _, _, _ = batch.input_imgs.shape
     _, num_aux_views, _, _, _ = batch.aux_imgs.shape
 
@@ -79,23 +82,51 @@ def step(model: AvaVGGT, batch: SampleBatch, dev_a, dev_b):
         render_mode="RGB",
     )
 
+    render_colors = render_colors.permute(0, 1, 4, 2, 3)
+    render_alphas = render_alphas.permute(0, 1, 4, 2, 3)
+
     rgb_truth = torch.cat([batch.input_imgs.to(dev_b), batch.aux_imgs.to(dev_b)], dim=1)
 
     mask_truth = torch.cat(
         [batch.input_masks.to(dev_b), batch.aux_masks.to(dev_b)], dim=1
     )
 
+    masked_rgb = rgb_truth * mask_truth
+
     loss = nn.L1Loss()
-    rgb_loss = loss(render_colors, rgb_truth.permute(0, 1, 3, 4, 2))
-    alpha_loss = loss(render_alphas, mask_truth.permute(0, 1, 3, 4, 2))
+    rgb_loss = loss(render_colors, masked_rgb)
+    alpha_loss = loss(render_alphas, mask_truth)
 
     gs_count = torch.count_nonzero(out["opacities"] > 0.05)
 
-    return rgb_loss, alpha_loss, out["gate"].mean(), gs_count
+    if ssim:
+        # fused_ssim outputs a SSIM score which is [0, 1] where
+        # 0 is not similar at all and 1 is exactly the same.
+        ssim_loss = 1.0 - fused_ssim(render_colors, masked_rgb)
+    else:
+        ssim_loss = None
+
+    if hist:
+        gate_hist = wandb.Histogram(out["gate"].detach().reshape(-1).cpu())
+        op_hist = wandb.Histogram(out["opacities"].detach().reshape(-1).cpu())
+    else:
+        gate_hist = None
+        op_hist = None
+
+    gate_loss = (out["gate"] * (1.0 - out["gate"])).mean()
+
+    return (
+        rgb_loss,
+        alpha_loss,
+        ssim_loss,
+        gate_loss,
+        gs_count,
+        gate_hist,
+        op_hist,
+    )
 
 
 def main():
-
     if not torch.cuda.is_available():
         raise RuntimeError("Cuda is required for rendering splats")
 
@@ -173,22 +204,32 @@ def main():
         run.watch(model_ddp, log_freq=100)
 
     curr_step = 0
-    pbar = tqdm(train_loader, disable=(local_rank != 0))
     for epoch in trange(config["epochs"], disable=(local_rank != 0)):
         train_sampler.set_epoch(epoch)
 
         model.train()
 
-        epoch_loss = torch.tensor(0, device=dev_b)
-        num_batches = torch.tensor(0, device=dev_b)
+        epoch_loss = torch.tensor(0, device=dev_b, dtype=torch.float32)
+        num_batches = torch.tensor(0, device=dev_b, dtype=torch.float32)
+
+        pbar = tqdm(train_loader, disable=(local_rank != 0))
         for batch_index, batch in enumerate(pbar):
             optimizer.zero_grad(set_to_none=True)
 
-            rgb_loss, alpha_loss, gate_loss, gs_count = step(
-                model_ddp, batch, dev_a, dev_b
+            rgb_loss, alpha_loss, ssim_loss, gate_loss, gs_count, gate_hist, op_hist = (
+                step(
+                    model_ddp,
+                    batch,
+                    dev_a,
+                    dev_b,
+                    ssim=(epoch >= config["ssim_epoch"]),
+                    hist=(local_rank == 0 and curr_step % 25 == 0),
+                )
             )
+
             loss = (
                 config["l_rgb"] * rgb_loss
+                + (config["l_ssim"] * ssim_loss if ssim_loss is not None else 0)
                 + config["l_alpha"] * alpha_loss
                 + config["l_gate"] * gate_loss
             )
@@ -196,16 +237,19 @@ def main():
             loss.backward()
             optimizer.step()
 
-            epoch_loss += loss
+            epoch_loss += loss.item()
             num_batches += 1
 
-            if local_rank == 0 and curr_step % 100 == 0:
+            if local_rank == 0 and curr_step % 25 == 0:
                 run.log(
                     {
                         "epoch": epoch,
                         "gs-count": gs_count.item(),
+                        "gate-hist": gate_hist,
+                        "opacity-hist": op_hist,
                         "step-loss": loss.item(),
                         "rgb-loss": rgb_loss.item(),
+                        "ssim-loss": ssim_loss.item() if ssim_loss is not None else 0,
                         "alpha-loss": alpha_loss.item(),
                         "gate-loss": gate_loss.item(),
                     },
@@ -222,15 +266,20 @@ def main():
 
         with torch.no_grad():
             model.eval()
-            val_loss = torch.tensor(0, device=dev_b)
-            num_val_batches = torch.tensor(0, device=dev_b)
+            val_loss = torch.tensor(0, device=dev_b, dtype=torch.float32)
+            num_val_batches = torch.tensor(0, device=dev_b, dtype=torch.float32)
 
             for batch in val_loader:
-                rgb_loss, alpha_loss, gate_loss, gs_count = step(
-                    model_ddp, batch, dev_a, dev_b
+                rgb_loss, alpha_loss, ssim_loss, gate_loss, gs_count, _, _ = step(
+                    model_ddp,
+                    batch,
+                    dev_a,
+                    dev_b,
+                    ssim=(epoch >= config["ssim_epoch"]),
                 )
                 loss = (
                     config["l_rgb"] * rgb_loss
+                    + (config["l_ssim"] * ssim_loss if ssim_loss is not None else 0)
                     + config["l_alpha"] * alpha_loss
                     + config["l_gate"] * gate_loss
                 )
@@ -252,8 +301,8 @@ def main():
             run.log(
                 {
                     "epoch": epoch,
-                    "epoch-loss": epoch_loss / num_batches,
-                    "val-loss": val_loss / num_val_batches,
+                    "epoch-loss": (epoch_loss / num_batches).item(),
+                    "val-loss": (val_loss / num_val_batches).item(),
                 },
                 step=curr_step,
             )
