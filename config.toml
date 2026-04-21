@@ -2,15 +2,15 @@ ava_bucket = "https://fb-baas-f32eacb9-8abb-11eb-b2b8-4857dd089e15.s3.amazonaws.
 seed = 42
 
 # data splitting
-train_ratio = 0.01
+train_ratio = 0.8
 val_ratio = 0.1
 # implied test_ratio = 0.1
 
 num_views = 6
-num_aux = 4
+num_aux = 8
 num_frames = 8
 view_angle = 80
 
 max_samples = 100
 
-cache = false
+cache = true

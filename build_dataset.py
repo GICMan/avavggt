@@ -83,6 +83,9 @@ class Sample:
         return path
 
 
+ORIGINAL_FRAME_WIDTH = 2668
+
+
 class Camera:
     def __init__(self, cap, cam, w2h_rot, w2h_transl, orient_rot):
         self.id = cam["cameraId"]
@@ -101,7 +104,7 @@ class Camera:
         c2w_transl = orient_rot @ (w2h_rot @ (-w2c_rot.T @ w2c_transl) + w2h_transl)
 
         # creates a 3x4 transformation matrix
-        self.c2w = np.concat([c2w_rot, c2w_transl[:, None]], axis=1)
+        self.c2w = np.concatenate([c2w_rot, c2w_transl[:, None]], axis=1)
 
     @property
     def position(self):
@@ -147,6 +150,7 @@ class Camera:
 
         self.imgs = {}
         self.masks = {}
+        self.intrins_by_frame = {}
 
         for frame_id in self.frame_ids:
             try:
@@ -163,11 +167,18 @@ class Camera:
                     cropped_img = img.crop(box)
                     cropped_mask = Image.fromarray(binary_mask).crop(box)
 
+                scale = 518 / img.width
+                intrins = self.intrins.copy()
+                intrins[:2, :] *= img.width / ORIGINAL_FRAME_WIDTH
+                intrins[1, 2] -= y_crop
+                intrins[:2, :] *= scale
+
                 resized_img = cropped_img.resize((518, 518))
                 resized_mask = cropped_mask.resize((518, 518))
 
                 self.imgs[frame_id] = np.asarray(resized_img)
                 self.masks[frame_id] = np.asarray(resized_mask)
+                self.intrins_by_frame[frame_id] = intrins
             except KeyError:
                 logger.warning(
                     f"Frame id could not be found {self.cap.folder}/{self.id}/{frame_id:006d}"
@@ -177,9 +188,11 @@ class Camera:
 
 
 class DatasetBuilder:
-    def __init__(self, config_path):
+    def __init__(self, config_path, no_train):
         with open(config_path, "rb") as f:
             self.c = Config(**tomllib.load(f))
+
+        self.no_train = no_train
 
         logger.info("Config loaded")
         logger.info(f"Random seed: {self.c.seed}")
@@ -372,12 +385,16 @@ class DatasetBuilder:
                 input_masks=np.stack(input_masks),
                 input_imgs=np.stack(input_imgs),
                 input_c2ws=np.stack([cam.c2w for cam in input_cams]),
-                input_intrin=np.stack([cam.intrins for cam in input_cams]),
+                input_intrin=np.stack(
+                    [cam.intrins_by_frame[frame_id] for cam in input_cams]
+                ),
                 aux_cam_ids=[cam.id for cam in aux_cams[frame_id]],
                 aux_masks=np.stack(aux_masks),
                 aux_imgs=np.stack(aux_imgs),
                 aux_c2ws=np.stack([cam.c2w for cam in aux_cams[frame_id]]),
-                aux_intrin=np.stack([cam.intrins for cam in aux_cams[frame_id]]),
+                aux_intrin=np.stack(
+                    [cam.intrins_by_frame[frame_id] for cam in aux_cams[frame_id]]
+                ),
             )
             samples.append(s.write())
 
@@ -397,6 +414,9 @@ class DatasetBuilder:
             f"val: {len(captures['val'])} "
             f"test (implied): {len(captures['test'])}"
         )
+
+        if self.no_train:
+            del captures["train"]
 
         tqdm.set_lock(Lock())
 
@@ -431,10 +451,15 @@ def main():
         default="./config.toml",
         help="Path to config toml file",
     )
+    parser.add_argument(
+        "--no-train",
+        action="store_true",
+        help="Remake training set?",
+    )
     args = parser.parse_args()
 
     with logging_redirect_tqdm():
-        builder = DatasetBuilder(args.config)
+        builder = DatasetBuilder(args.config, args.no_train)
         builder.build()
 
 
