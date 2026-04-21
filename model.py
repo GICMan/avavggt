@@ -28,9 +28,13 @@ SH_DEGREE = 2
 SH_BASES = (SH_DEGREE + 1) ** 2
 SH_CHANNELS = 3 * SH_BASES
 
-NUM_GAUSSIANS = 1_000_000
+GS_MIN_SCALE = 0.0003
+GS_MAX_SCALE = 0.02
+GS_MAX_OFFSET = 0.25
 
-GS_SCALE = 0.001
+DOWN_SAMPLE = 3
+
+CONF_THRESH = 3
 
 
 class AvaVGGT(nn.Module):
@@ -69,6 +73,7 @@ class AvaVGGT(nn.Module):
 
         self.gs_feature_head = DPTHead(
             dim_in=2 * EMBED_DIM,
+            down_ratio=DOWN_SAMPLE,
             features=GS_FEATURE_DIM,
             feature_only=True,
         )
@@ -76,9 +81,10 @@ class AvaVGGT(nn.Module):
 
         # map each param to it's dimensionality
         gs_proj_dim = {
+            "offset": 3,  # 4d quats
             "rotation": 4,  # 4d quats
             "scale": 3,  # anisotropic scale
-            "opacity": 2,  # one for straight opacity the other one for "gate"
+            "opacity": 1,  # scalar opacity
         }
 
         self.gs_proj_layers = nn.ModuleDict(
@@ -156,7 +162,7 @@ class AvaVGGT(nn.Module):
         Args:
             imgs: torch.Tensor shape B, N, 3, H, W
         """
-        batch_size, num_views, _, width, height = imgs.shape
+        batch_size, num_views, _, img_width, img_height = imgs.shape
 
         with torch.no_grad():
             agg_features, patch_start_idx = self.aggregator(imgs)
@@ -171,11 +177,25 @@ class AvaVGGT(nn.Module):
                     camera_encodings, img_size=(IMG_SIZE, IMG_SIZE), device=self.dev_a
                 )
 
-                depth_map, _ = self.depth_head(
+                depth_map, depth_conf = self.depth_head(
                     agg_features,
                     images=imgs,
                     patch_start_idx=patch_start_idx,
                 )
+
+                depth_conf = functional.interpolate(
+                    depth_conf.squeeze(-1),
+                    mode="bilinear",
+                    scale_factor=(1 / DOWN_SAMPLE),
+                )
+                depth_conf = (depth_conf > CONF_THRESH).to(self.dev_b)
+
+                depth_map = functional.interpolate(
+                    depth_map.squeeze(-1),
+                    mode="bilinear",
+                    scale_factor=(1 / DOWN_SAMPLE),
+                )
+                _, _, height, width = depth_map.shape
 
                 point_map, oriented_extrinsics = self._unproject_maps(
                     depth_map, extrinsics, intrinsics
@@ -184,7 +204,7 @@ class AvaVGGT(nn.Module):
                 oriented_extrinsics = oriented_extrinsics.to(
                     self.dev_b, non_blocking=True
                 )
-                gs_param_maps["means"] = point_map.to(self.dev_b, non_blocking=True)
+                base_means = point_map.to(self.dev_b, non_blocking=True)
 
             gs_feature_map = self.gs_feature_head(
                 agg_features,
@@ -201,6 +221,11 @@ class AvaVGGT(nn.Module):
                 batch_size * num_views, -1, height, width
             )
 
+            offset_map = self.gs_proj_layers["offset"](flat_gs_feature_map)
+            offsets = offset_map.permute(0, 2, 3, 1)
+            offsets = functional.tanh(offsets) * GS_MAX_OFFSET
+            gs_param_maps["means"] = base_means + offsets
+
             rotation_map = self.gs_proj_layers["rotation"](flat_gs_feature_map)
             rotations = rotation_map.permute(0, 2, 3, 1)
             rotations = functional.normalize(rotations, dim=-1)
@@ -212,7 +237,9 @@ class AvaVGGT(nn.Module):
 
             scale_map = self.gs_proj_layers["scale"](flat_gs_feature_map)
             scales = scale_map.permute(0, 2, 3, 1)
-            scales = functional.softplus(scales) * GS_SCALE
+            scales = GS_MIN_SCALE + (GS_MAX_SCALE - GS_MIN_SCALE) * functional.sigmoid(
+                scales
+            )
             # may need to add a min scale if we find them disappearing
             # or clamping if they are exploading
             gs_param_maps["scales"] = scales.reshape(
@@ -222,14 +249,22 @@ class AvaVGGT(nn.Module):
             opacity_map = self.gs_proj_layers["opacity"](flat_gs_feature_map)
             opacities = opacity_map.permute(0, 2, 3, 1)
             opacities = functional.sigmoid(opacities)
-            opacities = opacities.reshape(batch_size, num_views, height, width, 2)
-            gs_param_maps["opacities"] = opacities.prod(dim=-1, keepdim=True)
+            opacities = opacities.reshape(batch_size, num_views, height, width, 1)
+            gs_param_maps["opacities"] = opacities * depth_conf.unsqueeze(-1)
 
-            ray_dirs = self._ray_directions(intrinsics, oriented_extrinsics)
-            flat_ray_dirs = ray_dirs.permute(0, 1, 4, 2, 3).reshape(
-                batch_size * num_views, 3, IMG_SIZE, IMG_SIZE
+            ray_dirs = self._ray_directions(
+                intrinsics, oriented_extrinsics, height, width
             )
+            flat_ray_dirs = ray_dirs.permute(0, 1, 4, 2, 3).reshape(
+                batch_size * num_views, 3, height, width
+            )
+
             flat_rgb = imgs.reshape(batch_size * num_views, 3, IMG_SIZE, IMG_SIZE)
+            flat_rgb = functional.interpolate(
+                flat_rgb,
+                mode="bilinear",
+                scale_factor=(1 / DOWN_SAMPLE),
+            )
 
             rgb_features = self.rgb_encoder(flat_rgb)
             ray_features = self.ray_encoder(flat_ray_dirs)
@@ -249,7 +284,7 @@ class AvaVGGT(nn.Module):
             **gs_params,
             "extrinsics": oriented_extrinsics,
             "intrinsics": intrinsics,
-            "gate": opacities[..., 1],
+            "depth_conf": depth_conf,
         }
 
     def _decode_cameras(
@@ -325,7 +360,7 @@ class AvaVGGT(nn.Module):
 
         Args:
             depth_map (torch.Tensor): The depth maps with expected
-                shape (B, N, S, S, 1) where B is the batch size, N is
+                shape (B, N, S, S) where B is the batch size, N is
                 the number of views, S is the image size (square), and
                 the final 1 is just there for some reason
             extrinsics (torch.Tensor): Extrinsic camera parameters
@@ -344,14 +379,14 @@ class AvaVGGT(nn.Module):
         device = depth_map.device
 
         # convert depth maps to points in the local camera coordinate frame
-        batch_size, num_views, height, width, _ = depth_map.shape
-        z = depth_map.squeeze(-1)
+        batch_size, num_views, height, width = depth_map.shape
+        z = depth_map
 
         # we add extra dimensions to enable broadcasting
-        fx = intrinsics[..., 0, 0].unsqueeze(-1).unsqueeze(-1)
-        fy = intrinsics[..., 1, 1].unsqueeze(-1).unsqueeze(-1)
-        cx = intrinsics[..., 0, 2].unsqueeze(-1).unsqueeze(-1)
-        cy = intrinsics[..., 1, 2].unsqueeze(-1).unsqueeze(-1)
+        fx = intrinsics[..., 0, 0].unsqueeze(-1).unsqueeze(-1) / DOWN_SAMPLE
+        fy = intrinsics[..., 1, 1].unsqueeze(-1).unsqueeze(-1) / DOWN_SAMPLE
+        cx = intrinsics[..., 0, 2].unsqueeze(-1).unsqueeze(-1) / DOWN_SAMPLE
+        cy = intrinsics[..., 1, 2].unsqueeze(-1).unsqueeze(-1) / DOWN_SAMPLE
 
         v_range = torch.arange(height, device=device, dtype=depth_map.dtype)
         u_range = torch.arange(width, device=device, dtype=depth_map.dtype)
@@ -388,7 +423,9 @@ class AvaVGGT(nn.Module):
             oriented_extrinsics,
         )
 
-    def _ray_directions(self, intrinsics: torch.Tensor, extrinsics: torch.Tensor):
+    def _ray_directions(
+        self, intrinsics: torch.Tensor, extrinsics: torch.Tensor, height, width
+    ):
         """
         Build a normalized world-space ray direction for every image pixel.
 
@@ -404,7 +441,6 @@ class AvaVGGT(nn.Module):
             torch.Tensor: Unit ray directions in world coordinates with shape
                 (B, N, H, W, 3), where H and W are both `IMG_SIZE`.
         """
-        height, width = IMG_SIZE, IMG_SIZE
         batch_size, num_views, _, _ = intrinsics.shape
         device = intrinsics.device
         dtype = intrinsics.dtype

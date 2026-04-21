@@ -92,8 +92,8 @@ def main():
     with torch.no_grad():
         gs_params = model(imgs)
 
-    for param, val in gs_params.items():
-        print(f"Mean {param}: {val.mean()}")
+    # for param, val in gs_params.items():
+    #     print(f"Mean {param}: {val.mean()}")
 
     for i in range(6):
         # inverse, because the extrinsic matrix is given as cam FROM world

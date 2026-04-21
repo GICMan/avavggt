@@ -4,6 +4,7 @@ import os
 
 from dataloader import SampleBatch
 from pathlib import Path
+from dataclasses import dataclass
 
 import wandb
 
@@ -39,13 +40,29 @@ BATCH_SIZE = 1
 CONFIG = {
     "lr": 1e-4,
     "weight_decay": 1e-2,
-    "epochs": 100,
-    "ssim_epoch": 0,
-    "l_rgb": 0.75,
-    "l_ssim": 0.30,
-    "l_alpha": 0.25,
-    "l_gate": 0.045,
+    "epochs": 85,
+    "ssim_epoch": 10,
+    "l_in": 0.25,
+    "l_aux": 0.40,
+    "l_alpha": 0.40,
+    "l_ssim": 0.35,
 }
+
+
+@dataclass
+class Losses:
+    in_loss: torch.Tensor
+    aux_loss: torch.Tensor
+    alpha_loss: torch.Tensor
+    ssim_loss: torch.Tensor
+
+    def calc(self, config):
+        return (
+            self.in_loss * config["l_in"]
+            + self.aux_loss * config["l_aux"]
+            + self.alpha_loss * config["l_alpha"]
+            + (0.0 if self.ssim_loss is None else self.ssim_loss) * config["l_ssim"]
+        )
 
 
 def step(model: AvaVGGT, batch: SampleBatch, dev_a, dev_b, ssim=False, hist=False):
@@ -85,6 +102,9 @@ def step(model: AvaVGGT, batch: SampleBatch, dev_a, dev_b, ssim=False, hist=Fals
     render_colors = render_colors.permute(0, 1, 4, 2, 3)
     render_alphas = render_alphas.permute(0, 1, 4, 2, 3)
 
+    render_colors_in = render_colors[:, :6]
+    render_colors_aux = render_colors[:, 6:]
+
     rgb_truth = torch.cat([batch.input_imgs.to(dev_b), batch.aux_imgs.to(dev_b)], dim=1)
 
     mask_truth = torch.cat(
@@ -92,12 +112,15 @@ def step(model: AvaVGGT, batch: SampleBatch, dev_a, dev_b, ssim=False, hist=Fals
     )
 
     masked_rgb = rgb_truth * mask_truth
+    masked_rgb_in = masked_rgb[:, :6]
+    masked_rgb_aux = masked_rgb[:, 6:]
 
     loss = nn.L1Loss()
-    rgb_loss = loss(render_colors, masked_rgb)
-    alpha_loss = loss(render_alphas, mask_truth)
+    in_loss = loss(render_colors_in, masked_rgb_in)
+    aux_loss = loss(render_colors_aux, masked_rgb_aux)
+    alpha_loss = loss(render_alphas[:, :6], mask_truth[:, :6])
 
-    gs_count = torch.count_nonzero(out["opacities"] > 0.05)
+    gs_count = torch.count_nonzero(out["opacities"] > 0.05).detach()
 
     if ssim:
         # fused_ssim outputs a SSIM score which is [0, 1] where
@@ -107,22 +130,25 @@ def step(model: AvaVGGT, batch: SampleBatch, dev_a, dev_b, ssim=False, hist=Fals
         ssim_loss = None
 
     if hist:
-        gate_hist = wandb.Histogram(out["gate"].detach().reshape(-1).cpu())
         op_hist = wandb.Histogram(out["opacities"].detach().reshape(-1).cpu())
+        scale_hist = wandb.Histogram(out["scales"].detach().reshape(-1).cpu())
+        conf_hist = wandb.Histogram(out["depth_conf"].detach().reshape(-1).cpu())
     else:
-        gate_hist = None
         op_hist = None
-
-    gate_loss = (out["gate"] * (1.0 - out["gate"])).mean()
+        scale_hist = None
+        conf_hist = None
 
     return (
-        rgb_loss,
-        alpha_loss,
-        ssim_loss,
-        gate_loss,
+        Losses(
+            in_loss=in_loss,
+            aux_loss=aux_loss,
+            alpha_loss=alpha_loss,
+            ssim_loss=ssim_loss,
+        ),
         gs_count,
-        gate_hist,
         op_hist,
+        scale_hist,
+        conf_hist,
     )
 
 
@@ -141,8 +167,11 @@ def main():
     else:
         config = CONFIG
 
-    dev_a = torch.device("cuda", local_rank * 2)
-    dev_b = torch.device("cuda", local_rank * 2 + 1)
+    # dev_a = torch.device("cuda", local_rank * 2)
+    # dev_b = torch.device("cuda", local_rank * 2 + 1)
+
+    dev_a = torch.device("cuda", local_rank)
+    dev_b = torch.device("cuda", local_rank)
 
     train_dataset = AvaDataset(Path(TRAIN_PATH))
     train_sampler = data.distributed.DistributedSampler(
@@ -216,23 +245,16 @@ def main():
         for batch_index, batch in enumerate(pbar):
             optimizer.zero_grad(set_to_none=True)
 
-            rgb_loss, alpha_loss, ssim_loss, gate_loss, gs_count, gate_hist, op_hist = (
-                step(
-                    model_ddp,
-                    batch,
-                    dev_a,
-                    dev_b,
-                    ssim=(epoch >= config["ssim_epoch"]),
-                    hist=(local_rank == 0 and curr_step % 25 == 0),
-                )
+            losses, gs_count, op_hist, scale_hist, conf_hist = step(
+                model_ddp,
+                batch,
+                dev_a,
+                dev_b,
+                ssim=(epoch >= config["ssim_epoch"]),
+                hist=(local_rank == 0 and curr_step % 25 == 0),
             )
 
-            loss = (
-                config["l_rgb"] * rgb_loss
-                + (config["l_ssim"] * ssim_loss if ssim_loss is not None else 0)
-                + config["l_alpha"] * alpha_loss
-                + config["l_gate"] * gate_loss
-            )
+            loss = losses.calc(config)
 
             loss.backward()
             optimizer.step()
@@ -245,13 +267,18 @@ def main():
                     {
                         "epoch": epoch,
                         "gs-count": gs_count.item(),
-                        "gate-hist": gate_hist,
                         "opacity-hist": op_hist,
+                        "scale-hist": scale_hist,
+                        "conf-hist": conf_hist,
                         "step-loss": loss.item(),
-                        "rgb-loss": rgb_loss.item(),
-                        "ssim-loss": ssim_loss.item() if ssim_loss is not None else 0,
-                        "alpha-loss": alpha_loss.item(),
-                        "gate-loss": gate_loss.item(),
+                        "in-loss": losses.in_loss.item(),
+                        "aux-loss": losses.aux_loss.item(),
+                        "ssim-loss": (
+                            losses.ssim_loss.item()
+                            if losses.ssim_loss is not None
+                            else 0
+                        ),
+                        "alpha-loss": losses.alpha_loss.item(),
                     },
                     step=curr_step,
                 )
@@ -270,21 +297,15 @@ def main():
             num_val_batches = torch.tensor(0, device=dev_b, dtype=torch.float32)
 
             for batch in val_loader:
-                rgb_loss, alpha_loss, ssim_loss, gate_loss, gs_count, _, _ = step(
+                losses, gs_count, _, _, _ = step(
                     model_ddp,
                     batch,
                     dev_a,
                     dev_b,
                     ssim=(epoch >= config["ssim_epoch"]),
                 )
-                loss = (
-                    config["l_rgb"] * rgb_loss
-                    + (config["l_ssim"] * ssim_loss if ssim_loss is not None else 0)
-                    + config["l_alpha"] * alpha_loss
-                    + config["l_gate"] * gate_loss
-                )
 
-                val_loss += loss
+                val_loss += losses.calc(config)
                 num_val_batches += 1
 
             distributed.all_reduce(val_loss, op=distributed.ReduceOp.SUM)
