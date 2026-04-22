@@ -94,7 +94,7 @@ def step(model: AvaVGGT, batch: SampleBatch, config, run, curr_step, device):
     for rgb in render_colors[0]:
         renders.append(wandb.Image(rgb.cpu()))
 
-    if run is not None and curr_step % 10 == 0:
+    if run is not None and curr_step % 50 == 0:
         run.log(
             {
                 "batch_loss": loss_total,
@@ -225,7 +225,11 @@ def main():
 
             if local_rank == 0:
                 run.log(
-                    {"epoch": epoch, "val_loss": val_loss, "train_loss": train_loss},
+                    {
+                        "epoch": epoch,
+                        "val_loss": val_loss / num_val_batches,
+                        "train_loss": train_loss / num_batches,
+                    },
                     step=curr_step,
                 )
                 checkpoint = {

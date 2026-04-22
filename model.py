@@ -47,7 +47,7 @@ class AvaVGGT(nn.Module):
         conf_thresh=5,
         gs_max_offset=0.25,
         gs_min_scale=0.0003,
-        gs_max_scale=0.05,
+        gs_max_scale=0.01,
     ):
         """
         AvaVGGT adds Gaussian splatting parameter prediction
