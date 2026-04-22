@@ -12,8 +12,6 @@ import torch.utils.data as data
 
 import numpy as np
 
-from util import orient
-
 
 @dataclass(frozen=True)
 class SampleTensor:
@@ -55,14 +53,10 @@ class SampleTensor:
         w2c_rot = c2w_rot.transpose(-1, -2)
         w2c_transl = (-w2c_rot @ c2w_transl.unsqueeze(-1)).squeeze(-1)
 
-        w2c_oriented, _ = orient(
-            # add batch dimension
-            w2c_rot.unsqueeze(0),
-            w2c_transl.unsqueeze(0),
-        )
+        w2cs = torch.cat([w2c_rot, w2c_transl.unsqueeze(-1)], dim=-1)
 
         # index to remove batch dimension, and split back up input and aux
-        return w2c_oriented[0][:6], w2c_oriented[0][6:]
+        return w2cs[:6], w2cs[6:]
 
     @staticmethod
     def _convert_img(img: np.ndarray) -> torch.Tensor:
