@@ -21,7 +21,7 @@ from fused_ssim import fused_ssim
 CONFIG = {
     "lr": 1e-4,
     "weight_decay": 1e-2,
-    "epochs": 30,
+    "epochs": 50,
     "l_rgb": 0.70,
     "l_ssim": 0.30,
     "l_alpha": 0.10,
@@ -82,7 +82,11 @@ def step(model: AvaVGGT, batch: SampleBatch, config, run, curr_step, device):
 
     gs_count = torch.count_nonzero(out.opacities > 0.05).detach()
 
-    ssim_loss = 1.0 - fused_ssim(render_colors, masked_rgb)
+    # fused_ssim expects 2D images in [N, C, H, W]. Flatten the view axis
+    # into the batch axis and clamp to the documented [0, 1] range.
+    flat_render_colors = render_colors.flatten(0, 1).clamp(0.0, 1.0)
+    flat_masked_rgb = masked_rgb.flatten(0, 1).clamp(0.0, 1.0)
+    ssim_loss = 1.0 - fused_ssim(flat_render_colors, flat_masked_rgb)
 
     loss_total = (
         config["l_rgb"] * rgb_loss
@@ -164,7 +168,7 @@ def main():
         collate_fn=SampleBatch.collate,
     )
 
-    checkpoint_dir = Path("./checkpoints/tune_cam")
+    checkpoint_dir = Path("./checkpoints")
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
     model = AvaVGGT()

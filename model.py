@@ -40,7 +40,7 @@ class AvaOut:
 class AvaVGGT(nn.Module):
     def __init__(
         self,
-        down_ratio=3,
+        down_ratio=2,
         gs_feature_dim=128,
         gs_hidden_dim=64,
         sh_feature_dim=32,
